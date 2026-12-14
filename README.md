@@ -1,5 +1,9 @@
 # Chess Position Analyzer
 
+[![CI](https://github.com/VV-Servicess/chess-position-analyzer/actions/workflows/ci.yml/badge.svg)](https://github.com/VV-Servicess/chess-position-analyzer/actions/workflows/ci.yml)
+[![License: GPL v3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
+
 A small desktop board for studying chess positions with
 [Stockfish](https://stockfishchess.org/). Paste a FEN, click through moves, and
 watch the engine's best move, evaluation and top lines update live.
@@ -32,7 +36,7 @@ watch the engine's best move, evaluation and top lines update live.
 ## Quick start
 
 ```bash
-git clone https://github.com/<your-user>/chess-position-analyzer.git
+git clone https://github.com/VV-Servicess/chess-position-analyzer.git
 cd chess-position-analyzer
 python -m pip install -r requirements.txt
 python position_analyzer.py
