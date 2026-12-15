@@ -292,7 +292,8 @@ mod tests {
         touch(&engine);
         let path_var = std::env::join_paths([&dir]).unwrap();
 
-        let exts = vec![".EXE".to_owned(), ".BAT".to_owned()];
+        // Use the on-disk case so the test also passes on case-sensitive filesystems.
+        let exts = vec![".exe".to_owned(), ".BAT".to_owned()];
         let canonical_engine = fs::canonicalize(&engine).unwrap();
         assert_eq!(
             resolve_executable_with_exts("stockfish", Some(&path_var), &exts),
@@ -379,9 +380,11 @@ mod tests {
 
     #[test]
     fn labels_are_human_readable() {
+        // Forward slashes parse as separators on Windows too, so these labels
+        // are the same on every platform.
         assert_eq!(
             engine_label(Path::new(
-                r"C:\Programs\Stockfish\Stockfish 18\stockfish-windows-x86-64-avx512.exe"
+                "C:/Programs/Stockfish/Stockfish 18/stockfish-windows-x86-64-avx512.exe"
             )),
             "Stockfish 18 · stockfish-windows-x86-64-avx512"
         );
@@ -393,7 +396,7 @@ mod tests {
             "Stockfish (auto-installed)"
         );
         assert_eq!(
-            engine_label(Path::new(r"C:\tools\Stockfish 19\stockfish.exe")),
+            engine_label(Path::new("C:/tools/Stockfish 19/stockfish.exe")),
             "Stockfish 19 · stockfish"
         );
     }
