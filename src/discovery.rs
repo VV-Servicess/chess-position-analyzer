@@ -40,7 +40,7 @@ pub fn managed_engine_path() -> Option<PathBuf> {
 }
 
 /// Directory where Stockfish releases are installed by default on Windows.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn windows_local_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     env("LOCALAPPDATA")
         .filter(|s| !s.trim().is_empty())
@@ -62,6 +62,9 @@ pub fn candidate_engine_files(
     managed_dir: Option<&Path>,
 ) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
+    // `env` is only consulted by the Windows candidate list.
+    #[cfg(not(windows))]
+    let _ = env;
 
     #[cfg(windows)]
     {
