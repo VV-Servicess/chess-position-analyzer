@@ -81,6 +81,63 @@ pub fn parse_bestmove(line: &str) -> Option<String> {
     }
 }
 
+/// A UCI option advertised by the engine in an `option name ...` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UciOption {
+    pub name: String,
+    pub kind: String,
+    pub default: Option<String>,
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+    pub vars: Vec<String>,
+}
+
+/// Parse a UCI option declaration, e.g.
+/// `option name Hash type spin default 16 min 1 max 33554432`.
+pub fn parse_option_line(line: &str) -> Option<UciOption> {
+    let rest = line.trim().strip_prefix("option")?.trim_start();
+    let rest = rest
+        .strip_prefix("name ")
+        .or_else(|| rest.strip_prefix("name\t"))?
+        .trim_start();
+    let type_pos = rest.find(" type ")?;
+    let name = rest[..type_pos].trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut tokens = rest[type_pos + 1..].split_whitespace();
+    let mut option = UciOption {
+        name: name.to_owned(),
+        kind: String::new(),
+        default: None,
+        min: None,
+        max: None,
+        vars: Vec::new(),
+    };
+    let mut pending: Option<&str> = None;
+    for token in tokens.by_ref() {
+        if let Some(key) = pending.take() {
+            match key {
+                "type" => option.kind = token.to_ascii_lowercase(),
+                "default" => option.default = Some(token.to_owned()),
+                "min" => option.min = token.parse().ok(),
+                "max" => option.max = token.parse().ok(),
+                "var" => option.vars.push(token.to_owned()),
+                _ => {}
+            }
+            continue;
+        }
+        match token {
+            "type" | "default" | "min" | "max" | "var" => pending = Some(token),
+            _ => {}
+        }
+    }
+    if option.kind.is_empty() {
+        return None;
+    }
+    Some(option)
+}
+
 /// `id name Stockfish 19` -> `Some("Stockfish 19")`.
 pub fn parse_id_name(line: &str) -> Option<&str> {
     let rest = line.strip_prefix("id name")?;
@@ -126,6 +183,47 @@ mod tests {
         assert!(parse_info_line("bestmove e2e4").is_none());
         assert!(parse_info_line("info string NNUE loaded").is_none());
         assert!(parse_info_line("info depth 5 score cp").is_none());
+    }
+
+    #[test]
+    fn parses_engine_option_declarations() {
+        let spin = parse_option_line("option name Hash type spin default 16 min 1 max 33554432")
+            .expect("spin option");
+        assert_eq!(spin.name, "Hash");
+        assert_eq!(spin.kind, "spin");
+        assert_eq!(spin.default.as_deref(), Some("16"));
+        assert_eq!(spin.min, Some(1));
+        assert_eq!(spin.max, Some(33_554_432));
+
+        let combo = parse_option_line(
+            "option name Style type combo default Normal var Solid var Normal var Risky",
+        )
+        .unwrap();
+        assert_eq!(combo.name, "Style");
+        assert_eq!(combo.kind, "combo");
+        assert_eq!(combo.default.as_deref(), Some("Normal"));
+        assert_eq!(combo.vars, ["Solid", "Normal", "Risky"]);
+
+        let check = parse_option_line("option name Ponder type check default false").unwrap();
+        assert_eq!(check.name, "Ponder");
+        assert_eq!(check.kind, "check");
+        assert_eq!(check.default.as_deref(), Some("false"));
+
+        let button = parse_option_line("option name Clear Hash type button").unwrap();
+        assert_eq!(button.kind, "button");
+        assert_eq!(button.default, None);
+
+        let text = parse_option_line("option name SyzygyPath type string default <empty>").unwrap();
+        assert_eq!(text.name, "SyzygyPath");
+        assert_eq!(text.default.as_deref(), Some("<empty>"));
+    }
+
+    #[test]
+    fn rejects_bad_option_lines() {
+        assert!(parse_option_line("option name Threads type").is_none());
+        assert!(parse_option_line("option name type spin").is_none());
+        assert!(parse_option_line("info depth 4 score cp 1 pv e2e4").is_none());
+        assert!(parse_option_line("option type spin default 1").is_none());
     }
 
     #[test]

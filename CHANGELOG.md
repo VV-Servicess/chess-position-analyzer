@@ -4,6 +4,64 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-16
+
+### Added
+
+- PGN import, export and navigation: **Open PGN…**, **Paste PGN**, **Save
+  PGN…**, a game picker for multi-game files, a clickable move list and
+  `|<` `<` `>` `>|` navigation buttons. The custom parser handles headers,
+  comments, NAGs, nested variations (skipped in favour of the mainline),
+  multi-game files and FEN/SetUp starts; `--pgn FILE` opens the first game at
+  launch.
+- In-app **Settings** dialog for threads, hash size, MultiPV (`1`–`5`),
+  `SyzygyPath`, board/piece themes, and engine-specific UCI options with
+  check/spin/combo/text controls plus one-shot button options such as
+  **Clear Hash**. **Apply** persists settings, sends live `setoption`/button
+  commands and re-requests analysis.
+- Clickable principal variation lines: clicking a line plays its first move.
+- Whole-game **Evaluation graph**: evaluates every position at fixed depth 12
+  on a fresh, separate engine process (`MultiPV=1`, hash clamped to 16–256 MB,
+  30 s per position), shows progress, and jumps to a move when clicked.
+- Per-position **Analysis notes**, stored by canonical FEN in the config file
+  and saved as you type.
+- Keyboard move entry: type UCI (`e2e4`, `e7e8q`) or SAN (`Nf3`, `exd5`,
+  `O-O`, `e8=Q#`) moves on the board or in the Move box and press `Enter`.
+  Multiple space-separated moves can be played at once. Global shortcuts for
+  `Esc`, `F`, `Backspace`, arrows, `Home` and `End`.
+- Board themes (Brown, Green, Blue, Gray, Walnut) and piece styles (Classic,
+  Ivory, Slate, Neon).
+- **Open on Lichess** button for the position on the board.
+- App icon: embedded Windows `.exe` resource and runtime window/app icon
+  decoded from `assets/icon.png`.
+- Automatic Stockfish installation now resolves the asset through the GitHub
+  release API and verifies the downloaded archive's SHA-256 against the
+  published `digest` before extracting. Missing or mismatched digests abort
+  with a clear error.
+- Automatic engine restart after an unexpected exit, with backoff and a limit
+  of three consecutive failed restarts without a completed search.
+- Linux packaging templates (`.desktop` entry, icon and per-user `install.sh`),
+  a macOS `.app` bundle template, and a `v*` tag release workflow that
+  publishes Windows exe/zip, Linux x86_64 `.tar.gz`, a macOS universal
+  (Apple Silicon + Intel) zip, and `SHA256SUMS.txt`.
+- macOS is now covered by the Rust CI job.
+
+### Changed
+
+- `config.json` gains `multipv`, `syzygy_path`, `uci_options`, `board_theme`,
+  `piece_theme` and `notes`; older or partial config files load with defaults
+  for the new fields.
+- The engine worker performs a full UCI handshake, applies saved options after
+  `Ready`, stops an active search before `setoption`/button commands, and
+  handles coalesced command queues.
+- The default window is now `1240×840` with a `1040×720` minimum.
+- Loading a PGN game, applying a FEN, starting a new game or playing a new
+  move clears the evaluation graph; stepping through existing moves with
+  undo, redo or PGN navigation preserves it.
+- SAN rendering now uses full SAN with check/mate suffixes, and castling is
+  shown and clicked by the king's destination (`e1g1`/`e1c1`) rather than the
+  rook square.
+
 ## [2.0.0] - 2026-12-15
 
 ### Added
@@ -57,5 +115,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Test suite (FEN parsing, score formatting, engine discovery, GUI interaction,
   engine integration) and GitHub Actions CI for Python 3.10 and 3.12.
 
+[2.1.0]: https://github.com/VV-Servicess/chess-position-analyzer/releases/tag/v2.1.0
 [2.0.0]: https://github.com/VV-Servicess/chess-position-analyzer/releases/tag/v2.0.0
 [1.0.0]: https://github.com/VV-Servicess/chess-position-analyzer/releases/tag/v1.0.0

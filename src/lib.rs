@@ -2,12 +2,14 @@
 //!
 //! The crate is split into small, testable pieces:
 //!
-//! * [`position`] / [`fen`] — chess rules, FEN parsing and SAN variations
+//! * [`position`] / [`fen`] / [`pgn`] — chess rules, FEN parsing, PGN and SAN
 //! * [`score`] / [`uci`] — engine score formatting and UCI message parsing
-//! * [`engine`] — background UCI engine process
+//! * [`engine`] / [`graph`] — background UCI engine process and batch
+//!   evaluation of a whole game
 //! * [`discovery`] — finding installed engines
-//! * [`bootstrap`] — automatic Stockfish download and installation
+//! * [`bootstrap`] — automatic, checksum-verified Stockfish installation
 //! * [`config`] — persistent user settings
+//! * [`icon`] — embedded application icon
 //! * [`app`] — the egui desktop interface
 
 pub mod app;
@@ -16,6 +18,9 @@ pub mod config;
 pub mod discovery;
 pub mod engine;
 pub mod fen;
+pub mod graph;
+pub mod icon;
+pub mod pgn;
 pub mod position;
 pub mod score;
 pub mod uci;

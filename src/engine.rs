@@ -1,5 +1,6 @@
 //! Background UCI engine process: one reader thread, one writer thread, and a
-//! small command channel. New analysis requests interrupt the current search.
+//! small command channel. New analysis requests and option changes interrupt
+//! the current search so the engine is idle when they arrive.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -9,14 +10,17 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::uci::{parse_id_name, parse_info_line, InfoUpdate};
+use crate::uci::{parse_id_name, parse_info_line, parse_option_line, InfoUpdate, UciOption};
 
 /// Thinking-time presets shown in the UI.
 pub const LIMIT_CHOICES: [&str; 8] = [
     "1.0 s", "2.0 s", "3.0 s", "5.0 s", "10.0 s", "Depth 18", "Depth 22", "Depth 26",
 ];
 pub const DEFAULT_LIMIT_CHOICE: &str = "2.0 s";
-pub const MULTIPV: u32 = 3;
+/// Default number of principal variations shown.
+pub const DEFAULT_MULTIPV: u32 = 3;
+/// Largest MultiPV value offered in the settings dialog.
+pub const MAX_MULTIPV: u32 = 5;
 
 /// How long the engine should think about a position.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -65,6 +69,10 @@ impl ThinkLimit {
 pub enum EngineEvent {
     /// `id name ...` reported during the UCI handshake.
     Name(String),
+    /// One `option name ...` declaration reported during the handshake.
+    Option(UciOption),
+    /// `uciok`: all options are known and the engine accepts commands.
+    Ready,
     Info {
         gen: u64,
         info: InfoUpdate,
@@ -88,6 +96,9 @@ enum Command {
         name: String,
         value: String,
     },
+    Button {
+        name: String,
+    },
     Quit,
 }
 
@@ -105,6 +116,23 @@ struct Shared {
 impl Shared {
     fn lock(&self) -> std::sync::MutexGuard<'_, SearchState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Wait until the engine has acknowledged that it stopped searching.
+fn wait_until_idle(shared: &Shared, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let mut state = shared.lock();
+    while state.searching {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let (guard, _) = shared
+            .cv
+            .wait_timeout(state, deadline - now)
+            .unwrap_or_else(|e| e.into_inner());
+        state = guard;
     }
 }
 
@@ -191,7 +219,14 @@ impl EngineHandle {
     pub fn set_option(&self, name: &str, value: &str) {
         let _ = self.tx.send(Command::SetOption {
             name: name.to_owned(),
-            value: value.to_owned(),
+            value: value.replace(['\r', '\n'], " "),
+        });
+    }
+
+    /// Trigger a UCI `button` option (no value is sent).
+    pub fn press_button(&self, name: &str) {
+        let _ = self.tx.send(Command::Button {
+            name: name.to_owned(),
         });
     }
 
@@ -236,6 +271,12 @@ fn reader_loop(stdout: std::process::ChildStdout, ev_tx: Sender<EngineEvent>, sh
             };
             shared.cv.notify_all();
             let _ = ev_tx.send(EngineEvent::SearchFinished { gen });
+        } else if line == "uciok" {
+            let _ = ev_tx.send(EngineEvent::Ready);
+        } else if line.starts_with("option ") {
+            if let Some(option) = parse_option_line(line) {
+                let _ = ev_tx.send(EngineEvent::Option(option));
+            }
         } else if let Some(name) = parse_id_name(line) {
             let _ = ev_tx.send(EngineEvent::Name(name.to_owned()));
         }
@@ -266,7 +307,7 @@ fn writer_loop(
     let mut write =
         |line: &str| -> bool { writeln!(stdin, "{line}").is_ok() && stdin.flush().is_ok() };
 
-    // UCI handshake and engine options.
+    // UCI handshake and initial engine options.
     let mut ok = write("uci");
     ok &= write(&format!("setoption name Threads value {threads}"));
     ok &= write(&format!("setoption name Hash value {hash_mb}"));
@@ -276,18 +317,24 @@ fn writer_loop(
     if ok {
         'outer: while let Ok(first) = cmd_rx.recv() {
             let mut current = first;
+            let mut options: Vec<String> = Vec::new();
             let mut latest: Option<(u64, String, ThinkLimit)> = None;
-            let mut options: Vec<(String, String)> = Vec::new();
             let mut quit = false;
 
-            // Coalesce everything already queued: only the newest analysis runs.
+            // Coalesce everything already queued: only the newest analysis runs
+            // and options are applied in order.
             loop {
                 match current {
                     Command::Quit => {
                         quit = true;
                         break;
                     }
-                    Command::SetOption { name, value } => options.push((name, value)),
+                    Command::SetOption { name, value } => {
+                        options.push(format!("setoption name {name} value {value}"));
+                    }
+                    Command::Button { name } => {
+                        options.push(format!("setoption name {name}"));
+                    }
                     Command::Analyze { gen, fen, limit } => latest = Some((gen, fen, limit)),
                 }
                 match cmd_rx.try_recv() {
@@ -299,63 +346,60 @@ fn writer_loop(
                     }
                 }
             }
-            for (name, value) in options {
-                if !write(&format!("setoption name {name} value {value}")) {
-                    break 'outer;
+            if quit {
+                break;
+            }
+
+            // Interrupt the running search and wait until the engine has
+            // acknowledged with `bestmove`, so it is idle for option changes
+            // and stale `info` lines are not tagged with the new gen.
+            if shared.lock().searching {
+                if !write("stop") {
+                    break;
+                }
+                wait_until_idle(&shared, Duration::from_secs(3));
+                // A newer request may have arrived while we waited for `stop`.
+                loop {
+                    match cmd_rx.try_recv() {
+                        Ok(Command::Quit) | Err(TryRecvError::Disconnected) => {
+                            quit = true;
+                            break;
+                        }
+                        Ok(Command::SetOption { name, value }) => {
+                            options.push(format!("setoption name {name} value {value}"));
+                        }
+                        Ok(Command::Button { name }) => {
+                            options.push(format!("setoption name {name}"));
+                        }
+                        Ok(Command::Analyze { gen, fen, limit }) => {
+                            latest = Some((gen, fen, limit));
+                        }
+                        Err(TryRecvError::Empty) => break,
+                    }
                 }
             }
             if quit {
                 break;
             }
+
+            for option in &options {
+                if !write(option) {
+                    break 'outer;
+                }
+            }
             let Some((gen, fen, limit)) = latest else {
                 continue;
             };
 
-            // Interrupt the running search and wait until it acknowledged with
-            // `bestmove`, so stale `info` lines are not tagged with the new gen.
-            let was_searching = shared.lock().searching;
-            if was_searching {
-                if !write("stop") {
-                    break;
-                }
-                let deadline = Instant::now() + Duration::from_secs(3);
-                let mut state = shared.lock();
-                while state.searching {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        break;
-                    }
-                    let (guard, timeout) = shared
-                        .cv
-                        .wait_timeout(state, deadline - now)
-                        .unwrap_or_else(|e| e.into_inner());
-                    state = guard;
-                    if timeout.timed_out() {
-                        break;
-                    }
-                }
-            }
-
-            // A newer request may have arrived while we were waiting for `stop`.
-            let mut newest = (gen, fen, limit);
-            loop {
-                match cmd_rx.try_recv() {
-                    Ok(Command::Analyze { gen, fen, limit }) => newest = (gen, fen, limit),
-                    Ok(Command::SetOption { .. }) => {}
-                    Ok(Command::Quit) | Err(TryRecvError::Disconnected) => break 'outer,
-                    Err(TryRecvError::Empty) => break,
-                }
-            }
-
             {
                 let mut state = shared.lock();
-                state.active_gen = newest.0;
+                state.active_gen = gen;
                 state.searching = true;
             }
-            if !write(&format!("position fen {}", newest.1)) {
+            if !write(&format!("position fen {fen}")) {
                 break;
             }
-            if !write(&newest.2.go_command()) {
+            if !write(&limit.go_command()) {
                 break;
             }
         }
@@ -415,5 +459,10 @@ mod tests {
         assert_eq!(ThinkLimit::Time(2.0).go_command(), "go movetime 2000");
         assert_eq!(ThinkLimit::Time(0.5).go_command(), "go movetime 500");
         assert_eq!(ThinkLimit::Depth(18).go_command(), "go depth 18");
+    }
+
+    #[test]
+    fn multipv_bounds_are_sane() {
+        assert!((1..=MAX_MULTIPV).contains(&DEFAULT_MULTIPV));
     }
 }

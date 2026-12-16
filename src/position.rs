@@ -1,10 +1,12 @@
-//! Chess rules for the app: FEN conversion, click-to-move and SAN variations,
-//! all backed by [`shakmaty`].
+//! Chess rules for the app: FEN conversion, move input, click-to-move, SAN
+//! variations and the navigation timeline, all backed by [`shakmaty`].
 
 use shakmaty::fen::Fen;
-use shakmaty::san::San;
+use shakmaty::san::SanPlus;
 use shakmaty::uci::UciMove;
-use shakmaty::{CastlingMode, Chess, Color, EnPassantMode, Move, Piece, Position, Role, Square};
+use shakmaty::{
+    CastlingMode, Chess, Color, EnPassantMode, File, Move, Piece, Position, Role, Square,
+};
 
 /// Standard starting position.
 pub const START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
@@ -31,6 +33,23 @@ pub fn move_from_uci(pos: &Chess, uci: &str) -> Option<Move> {
     parsed.to_move(pos).ok()
 }
 
+/// Convert a SAN move (e.g. `Nf3`, `exd5`, `O-O`, `e8=Q#`) into a legal move.
+pub fn move_from_san(pos: &Chess, san: &str) -> Option<Move> {
+    let text = san.trim().replace('0', "O");
+    if text.is_empty() {
+        return None;
+    }
+    let parsed = SanPlus::from_ascii(text.as_bytes()).ok()?;
+    parsed.san.to_move(pos).ok()
+}
+
+/// Parse a move typed by the user: UCI coordinate notation (`e2e4`, `e7e8q`)
+/// or SAN (`Nf3`, `O-O`, `exd5`).
+pub fn parse_move_input(pos: &Chess, input: &str) -> Option<Move> {
+    let input = input.trim();
+    move_from_uci(pos, input).or_else(|| move_from_san(pos, input))
+}
+
 /// Render a UCI principal variation as SAN (`e4 e5 Nf3 ...`).
 ///
 /// If any move in the line is illegal (for example a stale PV from a search
@@ -51,7 +70,7 @@ pub fn variation_san(pos: &Chess, pv: &[String], max_plies: usize) -> String {
                 .collect::<Vec<_>>()
                 .join(" ");
         };
-        rendered.push(San::from_move(&current, mv).to_string());
+        rendered.push(SanPlus::from_move(current.clone(), mv).to_string());
         current = match current.play(mv) {
             Ok(next) => next,
             Err(_) => {
@@ -66,6 +85,22 @@ pub fn variation_san(pos: &Chess, pv: &[String], max_plies: usize) -> String {
     rendered.join(" ")
 }
 
+/// Destination square of a move for board display. For castling this is the
+/// king's destination (`g1`/`c1`/...) rather than shakmaty's rook square.
+pub fn move_target(mv: Move) -> Square {
+    match mv {
+        Move::Castle { king, rook } => {
+            let file = if rook.file() > king.file() {
+                File::new(6)
+            } else {
+                File::new(2)
+            };
+            Square::from_coords(file, king.rank())
+        }
+        _ => mv.to(),
+    }
+}
+
 /// A move that can be played from the currently selected square.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LegalTarget {
@@ -73,24 +108,53 @@ pub struct LegalTarget {
     pub is_capture: bool,
 }
 
-/// Board plus interaction state (selection, last move, undo history, flip).
+/// A played move in the current mainline, used for the move list and PGNs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveRecord {
+    pub san: String,
+    pub uci: String,
+    pub from: Square,
+    pub to: Square,
+}
+
+#[derive(Debug, Clone)]
+struct TimelineNode {
+    pos: Chess,
+    last_move: Option<(Square, Square)>,
+}
+
+/// Board plus interaction state: selection and the full navigation timeline
+/// (undo, redo and jumping to any move in a PGN).
 #[derive(Debug, Clone)]
 pub struct GameState {
     pub pos: Chess,
-    history: Vec<Chess>,
+    nodes: Vec<TimelineNode>,
+    cursor: usize,
+    moves: Vec<MoveRecord>,
     pub selected: Option<Square>,
     pub last_move: Option<(Square, Square)>,
     pub flipped: bool,
+    start_white_to_move: bool,
+    start_fullmove: u32,
 }
 
 impl GameState {
     pub fn new(pos: Chess, flipped: bool) -> Self {
+        let start_white_to_move = pos.turn() == Color::White;
+        let start_fullmove = pos.fullmoves().get();
         Self {
+            nodes: vec![TimelineNode {
+                pos: pos.clone(),
+                last_move: None,
+            }],
+            cursor: 0,
+            moves: Vec::new(),
             pos,
-            history: Vec::new(),
             selected: None,
             last_move: None,
             flipped,
+            start_white_to_move,
+            start_fullmove,
         }
     }
 
@@ -118,13 +182,71 @@ impl GameState {
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.history.is_empty()
+        self.cursor > 0
     }
 
-    /// Replace the position (new FEN, new game) and clear everything else.
+    pub fn can_redo(&self) -> bool {
+        self.cursor + 1 < self.nodes.len()
+    }
+
+    /// FEN of the starting position of the current timeline.
+    pub fn start_fen(&self) -> String {
+        position_to_fen(&self.nodes[0].pos)
+    }
+
+    /// FEN after every ply of the mainline, from the start position to the end.
+    pub fn position_fens(&self) -> Vec<String> {
+        self.nodes
+            .iter()
+            .map(|node| position_to_fen(&node.pos))
+            .collect()
+    }
+
+    /// Whether White is to move after `ply` moves from the start position.
+    pub fn white_to_move_at(&self, ply: usize) -> bool {
+        if ply.is_multiple_of(2) {
+            self.start_white_to_move
+        } else {
+            !self.start_white_to_move
+        }
+    }
+
+    /// Number of moves played from the start position to the shown position.
+    pub fn ply(&self) -> usize {
+        self.cursor
+    }
+
+    /// Number of moves in the mainline (including moves available via redo).
+    pub fn total_plies(&self) -> usize {
+        self.nodes.len() - 1
+    }
+
+    /// The mainline move list.
+    pub fn move_list(&self) -> &[MoveRecord] {
+        &self.moves
+    }
+
+    /// Side that moved first in the starting position.
+    pub fn start_white_to_move(&self) -> bool {
+        self.start_white_to_move
+    }
+
+    /// Move number of the starting position (normally 1).
+    pub fn start_fullmove(&self) -> u32 {
+        self.start_fullmove
+    }
+
+    /// Replace the position (new FEN, new game) and clear the timeline.
     pub fn set_position(&mut self, pos: Chess) {
+        self.start_white_to_move = pos.turn() == Color::White;
+        self.start_fullmove = pos.fullmoves().get();
+        self.nodes = vec![TimelineNode {
+            pos: pos.clone(),
+            last_move: None,
+        }];
+        self.cursor = 0;
+        self.moves.clear();
         self.pos = pos;
-        self.history.clear();
         self.selected = None;
         self.last_move = None;
     }
@@ -137,7 +259,7 @@ impl GameState {
             if mv.from() != Some(from) {
                 continue;
             }
-            let to = mv.to();
+            let to = move_target(mv);
             if !targets.iter().any(|t| t.to == to) {
                 targets.push(LegalTarget {
                     to,
@@ -148,12 +270,12 @@ impl GameState {
         targets
     }
 
-    /// Find the legal move from `from` to `to`; automatics promotions become
+    /// Find the legal move from `from` to `to`; automatic promotions become
     /// queens, like the original Python app.
     pub fn find_move(&self, from: Square, to: Square) -> Option<Move> {
         let mut fallback = None;
         for mv in self.pos.legal_moves() {
-            if mv.from() != Some(from) || mv.to() != to {
+            if mv.from() != Some(from) || move_target(mv) != to {
                 continue;
             }
             match mv.promotion() {
@@ -165,19 +287,33 @@ impl GameState {
         fallback
     }
 
-    /// Play a legal move, recording it for undo. Returns `false` if illegal.
+    /// Play a legal move, recording it on the timeline. Any moves that were
+    /// available via redo are discarded. Returns `false` if the move is illegal.
     pub fn play_move(&mut self, mv: Move) -> bool {
-        let previous = self.pos.clone();
-        match self.pos.clone().play(mv) {
-            Ok(next) => {
-                self.history.push(previous);
-                self.pos = next;
-                self.last_move = mv.from().map(|from| (from, mv.to()));
-                self.selected = None;
-                true
-            }
-            Err(_) => false,
+        let from = mv.from();
+        let to = move_target(mv);
+        let san = SanPlus::from_move(self.pos.clone(), mv).to_string();
+        let uci = UciMove::from_move(mv, CastlingMode::Standard).to_string();
+        let next = match self.pos.clone().play(mv) {
+            Ok(next) => next,
+            Err(_) => return false,
+        };
+        let last_move = from.map(|from| (from, to));
+
+        self.nodes.truncate(self.cursor + 1);
+        self.moves.truncate(self.cursor);
+        self.nodes.push(TimelineNode {
+            pos: next.clone(),
+            last_move,
+        });
+        if let Some(from) = from {
+            self.moves.push(MoveRecord { san, uci, from, to });
         }
+        self.cursor += 1;
+        self.pos = next;
+        self.last_move = last_move;
+        self.selected = None;
+        true
     }
 
     /// Handle a click on `square`. Returns the move if one was played.
@@ -215,23 +351,60 @@ impl GameState {
         self.selected = None;
     }
 
-    /// Undo the last move, restoring the previous position.
+    fn show_node(&mut self, index: usize) {
+        self.cursor = index;
+        self.pos = self.nodes[index].pos.clone();
+        self.last_move = self.nodes[index].last_move;
+        self.selected = None;
+    }
+
+    /// Step one move back. Returns `false` at the start position.
     pub fn undo(&mut self) -> bool {
-        match self.history.pop() {
-            Some(previous) => {
-                self.pos = previous;
-                self.selected = None;
-                self.last_move = None;
-                true
-            }
-            None => false,
+        if self.cursor == 0 {
+            return false;
         }
+        self.show_node(self.cursor - 1);
+        true
+    }
+
+    /// Step one move forward along the timeline. Returns `false` at the end.
+    pub fn redo(&mut self) -> bool {
+        if self.cursor + 1 >= self.nodes.len() {
+            return false;
+        }
+        self.show_node(self.cursor + 1);
+        true
+    }
+
+    /// Jump to the position after `ply` moves from the start. Returns `true`
+    /// when the shown position changed.
+    pub fn go_to_ply(&mut self, ply: usize) -> bool {
+        if ply >= self.nodes.len() || ply == self.cursor {
+            return false;
+        }
+        self.show_node(ply);
+        true
     }
 
     /// Squares of a UCI move, if it is legal in the current position.
     pub fn move_squares(&self, uci: &str) -> Option<(Square, Square)> {
         let mv = move_from_uci(&self.pos, uci)?;
-        mv.from().map(|from| (from, mv.to()))
+        mv.from().map(|from| (from, move_target(mv)))
+    }
+
+    /// Play a move typed as UCI or SAN. Returns `true` when it was played.
+    pub fn play_input(&mut self, input: &str) -> bool {
+        let Some(mv) = parse_move_input(&self.pos, input) else {
+            return false;
+        };
+        self.play_move(mv)
+    }
+
+    /// Squares of the first move of a PV, if it is legal in the current
+    /// position. Used by the clickable engine lines.
+    pub fn pv_first_move(&self, pv: &[String]) -> Option<Move> {
+        let first = pv.first()?;
+        move_from_uci(&self.pos, first)
     }
 }
 
@@ -266,11 +439,42 @@ mod tests {
             "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
         );
         assert!(!game.white_to_move());
+        assert_eq!(game.ply(), 1);
+        assert_eq!(game.move_list().len(), 1);
+        assert_eq!(game.move_list()[0].san, "e4");
+        assert_eq!(game.move_list()[0].uci, "e2e4");
 
         assert!(game.undo());
         assert_eq!(game.fen(), START_FEN);
         assert_eq!(game.last_move, None);
+        assert_eq!(game.ply(), 0);
         assert!(!game.undo());
+        assert!(game.can_redo());
+        assert!(game.redo());
+        assert_eq!(
+            game.fen(),
+            "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1"
+        );
+        assert!(!game.redo());
+        assert_eq!(game.move_list().len(), 1);
+    }
+
+    #[test]
+    fn playing_after_undo_discards_the_redo_branch() {
+        let mut game = after_start();
+        assert!(game.play_input("e2e4"));
+        assert!(game.play_input("e7e5"));
+        assert!(game.undo());
+        assert_eq!(game.total_plies(), 2);
+        assert!(game.play_input("c7c5"));
+        assert!(!game.can_redo());
+        assert_eq!(game.total_plies(), 2);
+        let san: Vec<&str> = game.move_list().iter().map(|m| m.san.as_str()).collect();
+        assert_eq!(san, ["e4", "c5"]);
+        assert!(game.go_to_ply(0));
+        assert_eq!(game.fen(), START_FEN);
+        assert!(game.go_to_ply(2));
+        assert!(game.fen().contains("2p5/4P3"));
     }
 
     #[test]
@@ -303,6 +507,32 @@ mod tests {
     }
 
     #[test]
+    fn castling_targets_are_the_king_destination() {
+        let mut game = GameState::new(
+            position_from_fen("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1").unwrap(),
+            false,
+        );
+        let targets = game.legal_targets(sq("e1"));
+        assert!(targets.iter().any(|t| t.to == sq("g1")));
+        assert!(targets.iter().any(|t| t.to == sq("c1")));
+        assert!(!targets.iter().any(|t| t.to == sq("h1")));
+
+        game.click(sq("e1"));
+        assert!(game.click(sq("g1")).is_some());
+        assert_eq!(game.last_move, Some((sq("e1"), sq("g1"))));
+        assert_eq!(game.move_list()[0].san, "O-O");
+        assert_eq!(game.move_list()[0].uci, "e1g1");
+        assert!(game.undo());
+        assert_eq!(game.move_squares("e1g1"), Some((sq("e1"), sq("g1"))));
+        assert_eq!(game.move_squares("e1c1"), Some((sq("e1"), sq("c1"))));
+
+        game.click(sq("e1"));
+        assert!(game.click(sq("c1")).is_some());
+        assert_eq!(game.last_move, Some((sq("e1"), sq("c1"))));
+        assert_eq!(game.move_list()[0].san, "O-O-O");
+    }
+
+    #[test]
     fn pawn_promotion_defaults_to_queen() {
         let mut game = GameState::new(
             position_from_fen("4k3/P7/8/8/8/8/8/4K3 w - - 0 1").unwrap(),
@@ -313,6 +543,8 @@ mod tests {
         let piece = game.piece_at(sq("a8")).unwrap();
         assert_eq!(piece.color, Color::White);
         assert_eq!(piece.role, Role::Queen);
+        assert_eq!(game.move_list()[0].san, "a8=Q+");
+        assert_eq!(game.move_list()[0].uci, "a7a8q");
     }
 
     #[test]
@@ -341,6 +573,28 @@ mod tests {
         let bad: Vec<String> = ["e2e5", "a7a6"].iter().map(|s| s.to_string()).collect();
         assert_eq!(variation_san(&pos, &bad, PV_PLIES), "e2e5 a7a6");
         assert_eq!(variation_san(&pos, &[], PV_PLIES), "");
+    }
+
+    #[test]
+    fn typed_moves_accept_uci_and_san() {
+        let mut game = after_start();
+        assert!(game.play_input("e2e4"));
+        assert!(game.play_input("e7e5"));
+        assert!(game.play_input("Ng1f3"));
+        assert!(game.play_input("b8c6"));
+        assert!(game.play_input("Bb5"));
+        assert!(game.play_input("a6"));
+        assert!(game.play_input("Ba4"));
+        assert!(game.play_input("Nf6"));
+        assert!(game.play_input("O-O"));
+        assert!(game.play_input("Be7"));
+        assert!(!game.play_input("not a move"));
+        let san: Vec<&str> = game.move_list().iter().map(|m| m.san.as_str()).collect();
+        assert_eq!(
+            san,
+            ["e4", "e5", "Nf3", "Nc6", "Bb5", "a6", "Ba4", "Nf6", "O-O", "Be7"]
+        );
+        assert_eq!(game.pv_first_move(&["e2e4".to_owned()]), None); // not white's turn
     }
 
     #[test]

@@ -11,6 +11,7 @@ use chess_position_analyzer::{APP_NAME, VERSION};
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Cli {
     fen: Option<String>,
+    pgn: Option<String>,
     engine: Option<String>,
     threads: Option<u32>,
     hash_mb: Option<u32>,
@@ -30,6 +31,7 @@ Arguments:
 
 Options:
   --fen <FEN>        same as the positional argument, for convenience
+  --pgn <FILE>       open a PGN file and load its first game
   --engine <PATH>    path to a UCI engine executable (or set STOCKFISH_PATH;
                      otherwise auto-detected, and downloaded if missing)
   --threads <N>      Stockfish threads (default: saved setting, initially 6)
@@ -67,6 +69,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 "-V" | "--version" => cli.version = true,
                 "--flip" => cli.flip = true,
                 "--fen" => cli.fen = Some(take_value("--fen")?),
+                "--pgn" => cli.pgn = Some(take_value("--pgn")?),
                 "--engine" => cli.engine = Some(take_value("--engine")?),
                 "--threads" => {
                     let value = take_value("--threads")?;
@@ -128,20 +131,35 @@ fn main() -> ExitCode {
         }
     });
 
+    let pgn = cli
+        .pgn
+        .and_then(|path| match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(error) => {
+                eprintln!("warning: could not read PGN file {path}: {error}");
+                None
+            }
+        });
+
     let options = StartupOptions {
         fen,
         engine: cli.engine,
         threads: cli.threads,
         hash_mb: cli.hash_mb,
         flip: cli.flip,
+        pgn,
     };
 
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title(APP_NAME)
+        .with_inner_size([1240.0, 840.0])
+        .with_min_inner_size([1040.0, 720.0])
+        .with_app_id("chess-position-analyzer");
+    if let Some(icon) = chess_position_analyzer::icon::app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let native_options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title(APP_NAME)
-            .with_inner_size([1120.0, 760.0])
-            .with_min_inner_size([940.0, 660.0])
-            .with_app_id("chess-position-analyzer"),
+        viewport,
         ..Default::default()
     };
 
@@ -185,6 +203,8 @@ mod tests {
         assert_eq!(cli.hash_mb, Some(512));
         assert!(cli.flip);
         assert!(!cli.help);
+        let cli = parse(&["--pgn", "study.pgn"]).unwrap();
+        assert_eq!(cli.pgn.as_deref(), Some("study.pgn"));
     }
 
     #[test]

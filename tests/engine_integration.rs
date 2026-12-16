@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use chess_position_analyzer::bootstrap::{install_latest_stockfish, BootstrapEvent};
 use chess_position_analyzer::discovery::{discover_engines, managed_engine_path};
 use chess_position_analyzer::engine::{EngineEvent, EngineHandle, ThinkLimit};
+use chess_position_analyzer::graph::{spawn_game_evaluation, GraphEvent};
 use chess_position_analyzer::position::{position_from_fen, variation_san, START_FEN};
 
 fn real_engine() -> Option<PathBuf> {
@@ -85,6 +86,110 @@ fn analyses_start_position_with_three_lines() {
     assert!(!san.is_empty());
     assert!(first.pv[0].len() >= 4, "uci move: {}", first.pv[0]);
     assert!(san.split_whitespace().count() >= 1);
+}
+
+#[test]
+fn reports_uci_options_and_applies_live_option_changes() {
+    let Some(path) = real_engine() else {
+        eprintln!("skipping: Stockfish is not installed");
+        return;
+    };
+
+    let (mut handle, rx) = EngineHandle::spawn(&path, 1, 16, 3).expect("spawn engine");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut options = BTreeMap::new();
+    let mut ready = false;
+    while Instant::now() < deadline && !ready {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(EngineEvent::Option(option)) => {
+                options.insert(option.name.clone(), option);
+            }
+            Ok(EngineEvent::Ready) => ready = true,
+            Ok(EngineEvent::Exited { message, .. }) => panic!("engine exited: {message}"),
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    assert!(ready, "engine never reported uciok");
+    for name in ["Threads", "Hash", "MultiPV", "SyzygyPath"] {
+        assert!(options.contains_key(name), "missing option {name}");
+    }
+    let multipv = &options["MultiPV"];
+    assert_eq!(multipv.kind, "spin");
+    assert!(multipv.min.is_some() && multipv.max.is_some());
+    let syzygy = &options["SyzygyPath"];
+    assert_eq!(syzygy.kind, "string");
+
+    // A live option change, a button option and a new analysis are coalesced
+    // in order; the search must respect MultiPV 1 afterwards.
+    handle.set_option("MultiPV", "1");
+    handle.press_button("Clear Hash");
+    handle.analyze(1, START_FEN.to_owned(), ThinkLimit::Time(0.4));
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut finished = false;
+    let mut pvs = BTreeMap::new();
+    while Instant::now() < deadline && !finished {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(EngineEvent::Info { gen: 1, info }) => {
+                pvs.insert(info.multipv, info);
+            }
+            Ok(EngineEvent::SearchFinished { gen: 1 }) => finished = true,
+            Ok(EngineEvent::Exited { message, .. }) => panic!("engine exited: {message}"),
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    handle.shutdown();
+    assert!(finished, "search after option changes did not finish");
+    assert_eq!(pvs.keys().copied().collect::<Vec<_>>(), vec![1]);
+    assert!(pvs[&1].score.is_some());
+}
+
+#[test]
+fn evaluates_every_position_for_the_game_graph() {
+    let Some(path) = real_engine() else {
+        eprintln!("skipping: Stockfish is not installed");
+        return;
+    };
+
+    let fens = vec![
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1".to_owned(),
+        "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1".to_owned(),
+        "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2".to_owned(),
+    ];
+    let rx = spawn_game_evaluation(&path, fens, 1, 16, 6);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut scores = BTreeMap::new();
+    let mut done = false;
+    let mut failed = None;
+    while Instant::now() < deadline && !done && failed.is_none() {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(GraphEvent::Score { ply, score }) => {
+                scores.insert(ply, score);
+            }
+            Ok(GraphEvent::Progress { done: p, total }) => {
+                assert!(p <= total);
+                assert_eq!(total, 3);
+            }
+            Ok(GraphEvent::Done) => done = true,
+            Ok(GraphEvent::Failed(message)) => failed = Some(message),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    assert_eq!(failed, None, "graph evaluation failed");
+    assert!(done, "graph evaluation did not finish in time");
+    assert_eq!(scores.keys().copied().collect::<Vec<_>>(), vec![0, 1, 2]);
+    for score in scores.values() {
+        assert!(matches!(
+            score,
+            chess_position_analyzer::score::Score::Cp(_)
+        ));
+    }
 }
 
 #[test]

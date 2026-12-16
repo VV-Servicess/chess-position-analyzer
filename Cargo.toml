@@ -1,13 +1,14 @@
 [package]
 name = "chess-position-analyzer"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 rust-version = "1.97"
-description = "Desktop chess analysis board powered by Stockfish, with an engine picker and automatic engine setup"
+description = "Desktop chess analysis board powered by Stockfish, with PGN navigation, an engine picker and automatic engine setup"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/VV-Servicess/chess-position-analyzer"
 keywords = ["chess", "stockfish", "analysis", "gui", "uci"]
 categories = ["game-engines", "gui"]
+build = "build.rs"
 
 [lib]
 name = "chess_position_analyzer"
@@ -31,6 +32,12 @@ tar = "0.4"
 rfd = "0.18"
 arboard = { version = "3", default-features = false }
 regex = "1"
+sha2 = "0.10"
+image = { version = "0.25", default-features = false, features = ["png"] }
+webbrowser = "1"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 3

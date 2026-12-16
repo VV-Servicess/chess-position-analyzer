@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
 
     steps:
       - uses: actions/checkout@v4
@@ -26,6 +26,12 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
             libgl1-mesa-dev libegl1-mesa-dev
+
+      - name: Install Stockfish (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install stockfish
+          echo "STOCKFISH_PATH=$(command -v stockfish)" >> "$GITHUB_ENV"
 
       - name: Install Stockfish (Windows)
         if: runner.os == 'Windows'

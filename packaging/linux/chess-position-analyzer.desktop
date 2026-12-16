@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Chess Position Analyzer
+Comment=Study chess positions with Stockfish
+Exec=chess-position-analyzer %f
+Icon=chess-position-analyzer
+Terminal=false
+Categories=Game;BoardGame;
+MimeType=application/x-chess-pgn;
+Keywords=chess;stockfish;analysis;pgn;fen;
+StartupNotify=true
+StartupWMClass=chess-position-analyzer

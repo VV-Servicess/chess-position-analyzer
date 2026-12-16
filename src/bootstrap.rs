@@ -16,8 +16,85 @@ use crate::discovery::{managed_engine_dir, managed_engine_path};
 
 const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/official-stockfish/Stockfish/releases/latest";
-const LATEST_DOWNLOAD_BASE: &str =
-    "https://github.com/official-stockfish/Stockfish/releases/latest/download";
+
+/// One downloadable file from a GitHub release, with its published SHA-256
+/// digest when GitHub reports one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub url: String,
+    pub sha256: Option<String>,
+}
+
+/// Extract the hex digest from a GitHub asset `digest` such as
+/// `sha256:3c8bf1...`.
+pub fn parse_sha256_digest(digest: &str) -> Option<String> {
+    let (algorithm, hex) = digest.trim().split_once(':')?;
+    if !algorithm.eq_ignore_ascii_case("sha256") {
+        return None;
+    }
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// SHA-256 of a byte slice as lowercase hex.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex_encode(&hasher.finalize())
+}
+
+/// SHA-256 of a file as lowercase hex, streamed in chunks.
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut file = File::open(path)
+        .map_err(|e| format!("Could not open {} for verification: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|e| format!("Could not read {} for verification: {e}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex_encode(&hasher.finalize()))
+}
+
+/// Verify that `path` has the expected SHA-256 hex digest.
+pub fn verify_sha256_file(path: &Path, expected_hex: &str) -> Result<(), String> {
+    let actual = sha256_file(path)?;
+    let expected = expected_hex.trim();
+    if actual.eq_ignore_ascii_case(expected) {
+        Ok(())
+    } else {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("archive");
+        Err(format!(
+            "SHA-256 mismatch for {name}: expected {}, got {}. The download was discarded.",
+            expected.to_ascii_lowercase(),
+            actual
+        ))
+    }
+}
 
 /// Progress messages sent from the installer thread to the UI.
 #[derive(Debug, Clone)]
@@ -170,35 +247,50 @@ fn download_to_file(
     Ok(())
 }
 
-/// Ask the GitHub release API for the download URL of a matching asset.
-fn resolve_asset_via_api(asset: &str) -> Result<String, String> {
-    let response = http_get(LATEST_RELEASE_API)?;
-    let body = response
-        .into_string()
-        .map_err(|e| format!("Could not read the release information: {e}"))?;
+/// Parse the assets (name, download URL, optional SHA-256 digest) out of a
+/// GitHub release JSON body.
+pub fn parse_release_assets(body: &str) -> Result<Vec<ReleaseAsset>, String> {
     let json: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| format!("Unexpected release information: {e}"))?;
+        serde_json::from_str(body).map_err(|e| format!("Unexpected release information: {e}"))?;
     let assets = json
         .get("assets")
         .and_then(|a| a.as_array())
         .ok_or_else(|| "The Stockfish release has no downloadable assets.".to_owned())?;
 
-    let mut names = Vec::new();
-    let mut urls = Vec::new();
+    let mut out = Vec::with_capacity(assets.len());
     for item in assets {
         if let (Some(name), Some(url)) = (
             item.get("name").and_then(|v| v.as_str()),
             item.get("browser_download_url").and_then(|v| v.as_str()),
         ) {
-            names.push(name.to_owned());
-            urls.push(url.to_owned());
+            let sha256 = item
+                .get("digest")
+                .and_then(|v| v.as_str())
+                .and_then(parse_sha256_digest);
+            out.push(ReleaseAsset {
+                name: name.to_owned(),
+                url: url.to_owned(),
+                sha256,
+            });
         }
     }
+    Ok(out)
+}
+
+/// Ask the GitHub release API for the download URL and checksum of a matching
+/// asset.
+fn resolve_asset_via_api(asset: &str) -> Result<ReleaseAsset, String> {
+    let response = http_get(LATEST_RELEASE_API)?;
+    let body = response
+        .into_string()
+        .map_err(|e| format!("Could not read the release information: {e}"))?;
+    let assets = parse_release_assets(&body)?;
+    let names: Vec<String> = assets.iter().map(|a| a.name.clone()).collect();
     let chosen = select_asset(&names, &[asset], platform_keywords())
         .ok_or_else(|| format!("No Stockfish download matches this platform ({asset})."))?;
-    let index = names.iter().position(|n| *n == chosen).unwrap_or(0);
-    urls.get(index)
-        .cloned()
+    assets
+        .into_iter()
+        .find(|a| a.name == chosen)
         .ok_or_else(|| "The Stockfish release has no download URL.".to_owned())
 }
 
@@ -346,22 +438,31 @@ pub fn install_latest_stockfish(progress: &dyn Fn(BootstrapEvent)) -> Result<Pat
     let _ = fs::remove_dir_all(&extract_dir);
     let _ = fs::remove_file(&archive_path);
 
-    progress(BootstrapEvent::Stage(format!("Downloading {asset}…")));
-    let direct_url = format!("{LATEST_DOWNLOAD_BASE}/{asset}");
-    if let Err(first_error) = download_to_file(&direct_url, &archive_path, progress) {
-        let _ = fs::remove_file(&archive_path);
-        progress(BootstrapEvent::Stage(
-            "Direct download failed, looking up the release…".to_owned(),
+    progress(BootstrapEvent::Stage(format!(
+        "Looking up the latest Stockfish release for {asset}…"
+    )));
+    let resolved = resolve_asset_via_api(asset)
+        .map_err(|e| format!("Could not look up the Stockfish release: {e}"))?;
+    let Some(expected_sha) = resolved.sha256.clone() else {
+        return Err(format!(
+            "The Stockfish release did not publish a SHA-256 digest for {asset}; \
+             refusing to install an unverified engine."
         ));
-        let resolved_url = resolve_asset_via_api(asset)
-            .map_err(|api_error| format!("{first_error} ({api_error})"))?;
-        progress(BootstrapEvent::Stage(format!("Downloading {asset}…")));
-        download_to_file(&resolved_url, &archive_path, progress)
-            .map_err(|e| format!("Could not download Stockfish: {e}"))?;
+    };
+
+    progress(BootstrapEvent::Stage(format!("Downloading {asset}…")));
+    if let Err(error) = download_to_file(&resolved.url, &archive_path, progress) {
+        let _ = fs::remove_file(&archive_path);
+        return Err(format!("Could not download Stockfish: {error}"));
     }
 
-    progress(BootstrapEvent::Extracting);
     let result = (|| -> Result<PathBuf, String> {
+        progress(BootstrapEvent::Stage(format!(
+            "Verifying SHA-256 checksum of {asset}…"
+        )));
+        verify_sha256_file(&archive_path, &expected_sha)?;
+
+        progress(BootstrapEvent::Extracting);
         fs::create_dir_all(&extract_dir)
             .map_err(|e| format!("Could not create {}: {e}", extract_dir.display()))?;
         extract_archive(&archive_path, &extract_dir)?;
@@ -541,5 +642,88 @@ mod tests {
         assert!(find_engine_binary(&dir, false).is_none());
         assert!(find_engine_binary(&dir, true).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_sha256_digests() {
+        let valid = "sha256:3c8bf1f9ea66a09350a40df4f632288285ac206d99f33ab5842c408fc30b48a7";
+        assert_eq!(
+            parse_sha256_digest(valid).as_deref(),
+            Some("3c8bf1f9ea66a09350a40df4f632288285ac206d99f33ab5842c408fc30b48a7")
+        );
+        assert_eq!(
+            parse_sha256_digest(
+                "SHA256:ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+            )
+            .as_deref(),
+            Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+        );
+        assert_eq!(parse_sha256_digest("sha256:1234"), None);
+        assert_eq!(
+            parse_sha256_digest("md5:3c8bf1f9ea66a09350a40df4f632288285"),
+            None
+        );
+        assert_eq!(parse_sha256_digest("not a digest"), None);
+    }
+
+    #[test]
+    fn sha256_matches_known_test_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn verifies_downloaded_archives_and_rejects_mismatches() {
+        let dir = temp_dir("checksum");
+        let archive = dir.join("stockfish.zip");
+        fs::write(&archive, b"pretend stockfish archive").unwrap();
+        let good = sha256_hex(b"pretend stockfish archive");
+        assert_eq!(sha256_file(&archive).unwrap(), good);
+        verify_sha256_file(&archive, &good).unwrap();
+        verify_sha256_file(&archive, &good.to_ascii_uppercase()).unwrap();
+
+        let bad = "0".repeat(64);
+        let error = verify_sha256_file(&archive, &bad).unwrap_err();
+        assert!(error.contains("mismatch"), "{error}");
+        assert!(verify_sha256_file(&dir.join("missing.zip"), &good).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_asset_urls_and_digests_from_release_json() {
+        let body = r#"{
+            "assets": [
+                {
+                    "name": "stockfish-windows-x86-64-universal.zip",
+                    "browser_download_url": "https://example.invalid/win.zip",
+                    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                },
+                {
+                    "name": "stockfish-macos-universal.tar.gz",
+                    "browser_download_url": "https://example.invalid/mac.tar.gz",
+                    "digest": null
+                }
+            ]
+        }"#;
+        let assets = parse_release_assets(body).unwrap();
+        assert_eq!(assets.len(), 2);
+        let names: Vec<String> = assets.iter().map(|a| a.name.clone()).collect();
+        let chosen = select_asset(
+            &names,
+            &["stockfish-windows-x86-64-universal.zip"],
+            &["windows", "x86-64"],
+        )
+        .unwrap();
+        let asset = assets.iter().find(|a| a.name == chosen).unwrap();
+        assert_eq!(asset.url, "https://example.invalid/win.zip");
+        assert_eq!(asset.sha256, Some("a".repeat(64)));
+        assert_eq!(assets[1].sha256, None);
+        assert!(parse_release_assets("{}").is_err());
     }
 }
