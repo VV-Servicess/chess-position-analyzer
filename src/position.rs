@@ -1,5 +1,12 @@
 //! Chess rules for the app: FEN conversion, move input, click-to-move, SAN
 //! variations and the navigation timeline, all backed by [`shakmaty`].
+//!
+//! The timeline is a move tree: `children[0]` of every node is the mainline
+//! continuation, siblings are analysis branches. The public navigation helpers
+//! (`undo`, `redo`, `go_to_ply`, `move_list`, `position_fens`) follow the
+//! mainline, while the branch helpers (`siblings`, `children_of`,
+//! `show_node_index`, `promote_to_mainline`, comments and NAGs) power the
+//! variation UI.
 
 use shakmaty::fen::Fen;
 use shakmaty::san::SanPlus;
@@ -121,15 +128,26 @@ pub struct MoveRecord {
 struct TimelineNode {
     pos: Chess,
     last_move: Option<(Square, Square)>,
+    /// Move that led to this node (`None` for the root).
+    mv: Option<MoveRecord>,
+    parent: Option<usize>,
+    /// Continuations: `children[0]` is the mainline, the rest are variations.
+    children: Vec<usize>,
+    depth: usize,
+    comment: String,
+    nags: Vec<String>,
 }
 
-/// Board plus interaction state: selection and the full navigation timeline
-/// (undo, redo and jumping to any move in a PGN).
+/// Board plus interaction state and the move tree (mainline, variations,
+/// comments and NAGs).
 #[derive(Debug, Clone)]
 pub struct GameState {
     pub pos: Chess,
     nodes: Vec<TimelineNode>,
     cursor: usize,
+    /// Cached mainline node indices (root..tip).
+    mainline: Vec<usize>,
+    /// Cached moves of the mainline.
     moves: Vec<MoveRecord>,
     pub selected: Option<Square>,
     pub last_move: Option<(Square, Square)>,
@@ -146,9 +164,16 @@ impl GameState {
             nodes: vec![TimelineNode {
                 pos: pos.clone(),
                 last_move: None,
+                mv: None,
+                parent: None,
+                children: Vec::new(),
+                depth: 0,
+                comment: String::new(),
+                nags: Vec::new(),
             }],
-            cursor: 0,
+            mainline: vec![0],
             moves: Vec::new(),
+            cursor: 0,
             pos,
             selected: None,
             last_move: None,
@@ -182,11 +207,12 @@ impl GameState {
     }
 
     pub fn can_undo(&self) -> bool {
-        self.cursor > 0
+        self.nodes[self.cursor].parent.is_some()
     }
 
+    /// True when the current position has a continuation (mainline or branch).
     pub fn can_redo(&self) -> bool {
-        self.cursor + 1 < self.nodes.len()
+        !self.nodes[self.cursor].children.is_empty()
     }
 
     /// FEN of the starting position of the current timeline.
@@ -196,9 +222,9 @@ impl GameState {
 
     /// FEN after every ply of the mainline, from the start position to the end.
     pub fn position_fens(&self) -> Vec<String> {
-        self.nodes
+        self.mainline
             .iter()
-            .map(|node| position_to_fen(&node.pos))
+            .map(|&node| position_to_fen(&self.nodes[node].pos))
             .collect()
     }
 
@@ -211,14 +237,15 @@ impl GameState {
         }
     }
 
-    /// Number of moves played from the start position to the shown position.
+    /// Number of moves from the start position to the shown position (depth in
+    /// the tree, even when exploring a variation).
     pub fn ply(&self) -> usize {
-        self.cursor
+        self.nodes[self.cursor].depth
     }
 
-    /// Number of moves in the mainline (including moves available via redo).
+    /// Number of moves in the mainline.
     pub fn total_plies(&self) -> usize {
-        self.nodes.len() - 1
+        self.mainline.len() - 1
     }
 
     /// The mainline move list.
@@ -236,16 +263,23 @@ impl GameState {
         self.start_fullmove
     }
 
-    /// Replace the position (new FEN, new game) and clear the timeline.
+    /// Replace the position (new FEN, new game) and clear the tree.
     pub fn set_position(&mut self, pos: Chess) {
         self.start_white_to_move = pos.turn() == Color::White;
         self.start_fullmove = pos.fullmoves().get();
         self.nodes = vec![TimelineNode {
             pos: pos.clone(),
             last_move: None,
+            mv: None,
+            parent: None,
+            children: Vec::new(),
+            depth: 0,
+            comment: String::new(),
+            nags: Vec::new(),
         }];
-        self.cursor = 0;
+        self.mainline = vec![0];
         self.moves.clear();
+        self.cursor = 0;
         self.pos = pos;
         self.selected = None;
         self.last_move = None;
@@ -287,32 +321,78 @@ impl GameState {
         fallback
     }
 
-    /// Play a legal move, recording it on the timeline. Any moves that were
-    /// available via redo are discarded. Returns `false` if the move is illegal.
-    pub fn play_move(&mut self, mv: Move) -> bool {
+    fn rebuild_mainline(&mut self) {
+        self.mainline.clear();
+        let mut index = 0usize;
+        self.mainline.push(index);
+        while let Some(&child) = self.nodes[index].children.first() {
+            self.mainline.push(child);
+            index = child;
+        }
+        self.moves = self
+            .mainline
+            .iter()
+            .skip(1)
+            .filter_map(|&node| self.nodes[node].mv.clone())
+            .collect();
+    }
+
+    fn node_for_move(&self, parent: usize, uci: &str) -> Option<usize> {
+        self.nodes[parent].children.iter().copied().find(|&child| {
+            self.nodes[child]
+                .mv
+                .as_ref()
+                .is_some_and(|record| record.uci == uci)
+        })
+    }
+
+    fn insert_child(&mut self, parent: usize, mv: Move, san: String, uci: String) -> Option<usize> {
+        let parent_pos = self.nodes.get(parent)?.pos.clone();
+        let next = parent_pos.play(mv).ok()?;
         let from = mv.from();
         let to = move_target(mv);
+        let last_move = from.map(|from| (from, to));
+        let depth = self.nodes[parent].depth + 1;
+        let index = self.nodes.len();
+        self.nodes.push(TimelineNode {
+            pos: next,
+            last_move,
+            mv: from.map(|from| MoveRecord { san, uci, from, to }),
+            parent: Some(parent),
+            children: Vec::new(),
+            depth,
+            comment: String::new(),
+            nags: Vec::new(),
+        });
+        self.nodes[parent].children.push(index);
+        Some(index)
+    }
+
+    /// Play a legal move from the current position. If the same move already
+    /// exists as a continuation it is followed instead of duplicated; otherwise
+    /// a new node is created and made the preferred continuation, keeping any
+    /// previous continuation as an analysis branch. Returns `false` if the move
+    /// is illegal.
+    pub fn play_move(&mut self, mv: Move) -> bool {
         let san = SanPlus::from_move(self.pos.clone(), mv).to_string();
         let uci = UciMove::from_move(mv, CastlingMode::Standard).to_string();
-        let next = match self.pos.clone().play(mv) {
-            Ok(next) => next,
-            Err(_) => return false,
-        };
-        let last_move = from.map(|from| (from, to));
-
-        self.nodes.truncate(self.cursor + 1);
-        self.moves.truncate(self.cursor);
-        self.nodes.push(TimelineNode {
-            pos: next.clone(),
-            last_move,
-        });
-        if let Some(from) = from {
-            self.moves.push(MoveRecord { san, uci, from, to });
+        if self.pos.clone().play(mv).is_err() {
+            return false;
         }
-        self.cursor += 1;
-        self.pos = next;
-        self.last_move = last_move;
-        self.selected = None;
+        if let Some(existing) = self.node_for_move(self.cursor, &uci) {
+            self.show_node(existing);
+            return true;
+        }
+        let parent = self.cursor;
+        let Some(index) = self.insert_child(parent, mv, san, uci) else {
+            return false;
+        };
+        // The newly played move becomes the preferred continuation; old
+        // continuations stay reachable as variations.
+        self.nodes[parent].children.retain(|&child| child != index);
+        self.nodes[parent].children.insert(0, index);
+        self.rebuild_mainline();
+        self.show_node(index);
         true
     }
 
@@ -358,31 +438,45 @@ impl GameState {
         self.selected = None;
     }
 
-    /// Step one move back. Returns `false` at the start position.
+    /// Show an arbitrary node of the tree (including variations). Returns
+    /// `true` when the shown position changed.
+    pub fn show_node_index(&mut self, node: usize) -> bool {
+        if node >= self.nodes.len() || node == self.cursor {
+            return false;
+        }
+        self.show_node(node);
+        true
+    }
+
+    /// Step one move back towards the start. Returns `false` at the start.
     pub fn undo(&mut self) -> bool {
-        if self.cursor == 0 {
+        let Some(parent) = self.nodes[self.cursor].parent else {
             return false;
-        }
-        self.show_node(self.cursor - 1);
+        };
+        self.show_node(parent);
         true
     }
 
-    /// Step one move forward along the timeline. Returns `false` at the end.
+    /// Step one move forward along the preferred continuation. Returns `false`
+    /// at the end of the line.
     pub fn redo(&mut self) -> bool {
-        if self.cursor + 1 >= self.nodes.len() {
+        let Some(&child) = self.nodes[self.cursor].children.first() else {
             return false;
-        }
-        self.show_node(self.cursor + 1);
+        };
+        self.show_node(child);
         true
     }
 
-    /// Jump to the position after `ply` moves from the start. Returns `true`
+    /// Jump to the position after `ply` moves of the mainline. Returns `true`
     /// when the shown position changed.
     pub fn go_to_ply(&mut self, ply: usize) -> bool {
-        if ply >= self.nodes.len() || ply == self.cursor {
+        let Some(&node) = self.mainline.get(ply) else {
+            return false;
+        };
+        if node == self.cursor {
             return false;
         }
-        self.show_node(ply);
+        self.show_node(node);
         true
     }
 
@@ -405,6 +499,190 @@ impl GameState {
     pub fn pv_first_move(&self, pv: &[String]) -> Option<Move> {
         let first = pv.first()?;
         move_from_uci(&self.pos, first)
+    }
+
+    // -- tree, variation and annotation API -------------------------------
+
+    /// Index of the node currently shown.
+    pub fn cursor_node(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn parent_of(&self, node: usize) -> Option<usize> {
+        self.nodes.get(node).and_then(|n| n.parent)
+    }
+
+    /// Continuations from `node`; the first child is the mainline.
+    pub fn children_of(&self, node: usize) -> &[usize] {
+        self.nodes
+            .get(node)
+            .map(|n| n.children.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// All continuations of the current node's parent (including the current
+    /// node when it is not the root).
+    pub fn siblings_of_current(&self) -> &[usize] {
+        match self.nodes[self.cursor].parent {
+            Some(parent) => self.children_of(parent),
+            None => &[],
+        }
+    }
+
+    /// SAN of the move leading to `node`.
+    pub fn san_at(&self, node: usize) -> Option<&str> {
+        self.nodes
+            .get(node)
+            .and_then(|n| n.mv.as_ref())
+            .map(|mv| mv.san.as_str())
+    }
+
+    /// Move record leading to `node`.
+    pub fn move_at(&self, node: usize) -> Option<&MoveRecord> {
+        self.nodes.get(node).and_then(|n| n.mv.as_ref())
+    }
+
+    /// Depth (move count from the start) of `node`.
+    pub fn depth_of(&self, node: usize) -> usize {
+        self.nodes.get(node).map(|n| n.depth).unwrap_or(0)
+    }
+
+    /// Index of the mainline node at `ply`, if `ply` is in range.
+    pub fn mainline_node(&self, ply: usize) -> Option<usize> {
+        self.mainline.get(ply).copied()
+    }
+
+    /// Position of `node` on the mainline, if it lies on it.
+    pub fn mainline_index_of(&self, node: usize) -> Option<usize> {
+        self.mainline.iter().position(|&n| n == node)
+    }
+
+    /// Node indices of the current line from the root to the cursor.
+    pub fn current_path(&self) -> Vec<usize> {
+        let mut path = Vec::new();
+        let mut node = Some(self.cursor);
+        while let Some(index) = node {
+            path.push(index);
+            node = self.nodes[index].parent;
+        }
+        path.reverse();
+        path
+    }
+
+    /// Moves of the current line (root..cursor), including variations.
+    pub fn current_line(&self) -> Vec<MoveRecord> {
+        self.current_path()
+            .into_iter()
+            .skip(1)
+            .filter_map(|node| self.nodes[node].mv.clone())
+            .collect()
+    }
+
+    /// UCI moves of the current line (root..cursor).
+    pub fn current_line_uci(&self) -> Vec<String> {
+        self.current_line().into_iter().map(|m| m.uci).collect()
+    }
+
+    /// Move `node` (and its ancestors) to the front of their parents' child
+    /// lists so the line through `node` becomes the mainline.
+    pub fn promote_to_mainline(&mut self, node: usize) -> bool {
+        if node >= self.nodes.len() {
+            return false;
+        }
+        let mut child = node;
+        let mut changed = false;
+        while let Some(parent) = self.nodes[child].parent {
+            let children = &mut self.nodes[parent].children;
+            if children.first().copied() != Some(child) {
+                children.retain(|&c| c != child);
+                children.insert(0, child);
+                changed = true;
+            }
+            child = parent;
+        }
+        if changed {
+            self.rebuild_mainline();
+        }
+        changed
+    }
+
+    /// True when `ancestor` is `node` or lies on its path to the root.
+    pub fn is_ancestor(&self, ancestor: usize, node: usize) -> bool {
+        let mut current = Some(node);
+        while let Some(index) = current {
+            if index == ancestor {
+                return true;
+            }
+            current = self.nodes.get(index).and_then(|n| n.parent);
+        }
+        false
+    }
+
+    /// Remove an analysis branch that does not contain the shown node.
+    pub fn delete_branch(&mut self, node: usize) -> bool {
+        if node == 0 || node >= self.nodes.len() || self.is_ancestor(node, self.cursor) {
+            return false;
+        }
+        let Some(parent) = self.nodes[node].parent else {
+            return false;
+        };
+        let before = self.nodes[parent].children.len();
+        self.nodes[parent].children.retain(|&child| child != node);
+        if self.nodes[parent].children.len() == before {
+            return false;
+        }
+        self.rebuild_mainline();
+        true
+    }
+
+    /// Comment attached to `node` (usually the last move of the line).
+    pub fn comment_at(&self, node: usize) -> &str {
+        self.nodes
+            .get(node)
+            .map(|n| n.comment.as_str())
+            .unwrap_or("")
+    }
+
+    pub fn set_comment_at(&mut self, node: usize, comment: impl Into<String>) {
+        if let Some(target) = self.nodes.get_mut(node) {
+            target.comment = comment.into();
+        }
+    }
+
+    pub fn nags_at(&self, node: usize) -> &[String] {
+        self.nodes
+            .get(node)
+            .map(|n| n.nags.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn set_nags_at(&mut self, node: usize, nags: Vec<String>) {
+        if let Some(target) = self.nodes.get_mut(node) {
+            target.nags = nags;
+        }
+    }
+
+    /// Comment of the currently shown node.
+    pub fn current_comment(&self) -> &str {
+        self.comment_at(self.cursor)
+    }
+
+    /// Create a new child of `parent` by appending (used when importing PGN
+    /// trees, where children already arrive in mainline-first order).
+    pub fn import_move(&mut self, parent: usize, mv: Move) -> Option<usize> {
+        if parent >= self.nodes.len() {
+            return None;
+        }
+        let san = SanPlus::from_move(self.nodes[parent].pos.clone(), mv).to_string();
+        let uci = UciMove::from_move(mv, CastlingMode::Standard).to_string();
+        self.insert_child(parent, mv, san, uci)
+    }
+
+    /// Recompute caches after a batch of [`GameState::import_move`] calls.
+    pub fn finish_import(&mut self, cursor: Option<usize>) {
+        self.rebuild_mainline();
+        let target = cursor.unwrap_or(0).min(self.nodes.len().saturating_sub(1));
+        self.show_node(target);
     }
 }
 
@@ -475,6 +753,77 @@ mod tests {
         assert_eq!(game.fen(), START_FEN);
         assert!(game.go_to_ply(2));
         assert!(game.fen().contains("2p5/4P3"));
+    }
+
+    #[test]
+    fn new_move_after_undo_becomes_mainline_and_old_line_stays_a_branch() {
+        let mut game = after_start();
+        assert!(game.play_input("e2e4"));
+        assert!(game.play_input("e7e5"));
+        assert!(game.undo());
+        assert!(game.play_input("c7c5"));
+        // e4 node now has two children: c5 (mainline) and e5 (variation).
+        let e4_node = game.mainline_node(1).unwrap();
+        let children = game.children_of(e4_node).to_vec();
+        assert_eq!(children.len(), 2);
+        assert_eq!(game.san_at(children[0]), Some("c5"));
+        assert_eq!(game.san_at(children[1]), Some("e5"));
+        assert!(game.children_of(children[1]).is_empty());
+
+        // Following the old line does not change the mainline.
+        assert!(game.show_node_index(children[1]));
+        assert_eq!(game.current_line_uci(), ["e2e4", "e7e5"]);
+        assert_eq!(game.total_plies(), 2);
+        let mainline: Vec<&str> = game.move_list().iter().map(|m| m.san.as_str()).collect();
+        assert_eq!(mainline, ["e4", "c5"]);
+
+        // Promoting the branch makes it the mainline.
+        assert!(game.promote_to_mainline(children[1]));
+        let mainline: Vec<&str> = game.move_list().iter().map(|m| m.san.as_str()).collect();
+        assert_eq!(mainline, ["e4", "e5"]);
+        assert_eq!(game.cursor_node(), children[1]);
+        assert_eq!(game.children_of(e4_node)[0], children[1]);
+    }
+
+    #[test]
+    fn replaying_an_existing_branch_move_reuses_the_node() {
+        let mut game = after_start();
+        assert!(game.play_input("e2e4"));
+        assert!(game.play_input("e7e5"));
+        assert!(game.undo());
+        assert!(game.play_input("c7c5"));
+        assert!(game.undo());
+        let e4_node = game.cursor_node();
+        let before = game.children_of(e4_node).len();
+        assert!(game.play_input("e7e5"));
+        assert_eq!(game.children_of(e4_node).len(), before);
+        assert_eq!(game.san_at(game.cursor_node()), Some("e5"));
+        // The mainline is still e4 c5.
+        let mainline: Vec<&str> = game.move_list().iter().map(|m| m.san.as_str()).collect();
+        assert_eq!(mainline, ["e4", "c5"]);
+    }
+
+    #[test]
+    fn comments_nags_and_branch_deletion() {
+        let mut game = after_start();
+        game.play_input("e2e4");
+        let root = 0;
+        game.set_comment_at(0, "root note");
+        game.play_input("e7e5");
+        let e5_node = game.cursor_node();
+        game.set_nags_at(e5_node, vec!["?!".to_owned()]);
+        game.undo();
+        game.play_input("c7c5");
+        assert_eq!(game.san_at(e5_node), Some("e5"));
+        assert_eq!(game.nags_at(e5_node), ["?!"]);
+        // Deleting a branch that is not on the cursor path works.
+        assert!(game.delete_branch(e5_node));
+        assert_eq!(game.children_of(1).len(), 1);
+        // Deleting the cursor or its ancestors is refused.
+        assert!(!game.delete_branch(game.cursor_node()));
+        assert!(!game.delete_branch(root));
+        assert!(!game.delete_branch(1));
+        assert_eq!(game.start_fen(), START_FEN);
     }
 
     #[test]

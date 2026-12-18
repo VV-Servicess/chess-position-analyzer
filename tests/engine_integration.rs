@@ -167,7 +167,7 @@ fn evaluates_every_position_for_the_game_graph() {
     let mut failed = None;
     while Instant::now() < deadline && !done && failed.is_none() {
         match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(GraphEvent::Score { ply, score }) => {
+            Ok(GraphEvent::Score { ply, score, .. }) => {
                 scores.insert(ply, score);
             }
             Ok(GraphEvent::Progress { done: p, total }) => {
@@ -176,6 +176,7 @@ fn evaluates_every_position_for_the_game_graph() {
             }
             Ok(GraphEvent::Done) => done = true,
             Ok(GraphEvent::Failed(message)) => failed = Some(message),
+            Ok(GraphEvent::Cancelled) => failed = Some("cancelled unexpectedly".to_owned()),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -244,6 +245,69 @@ fn new_request_interrupts_a_running_search() {
         elapsed < Duration::from_secs(6),
         "interrupt took {elapsed:?}; the 10 s search was not interrupted"
     );
+}
+
+#[test]
+fn stop_interrupts_an_infinite_search() {
+    let Some(path) = real_engine() else {
+        eprintln!("skipping: Stockfish is not installed");
+        return;
+    };
+
+    let (mut handle, rx) = EngineHandle::spawn(&path, 1, 16, 1).expect("spawn engine");
+    handle.analyze(1, START_FEN.to_owned(), ThinkLimit::Infinite);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut searching = false;
+    while Instant::now() < deadline && !searching {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(EngineEvent::Info { gen: 1, .. }) => searching = true,
+            Ok(EngineEvent::Exited { message, .. }) => panic!("engine exited: {message}"),
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    assert!(searching, "engine never reported analysis for go infinite");
+
+    let stopped_at = Instant::now();
+    handle.stop();
+    let mut stopped = false;
+    let deadline = stopped_at + Duration::from_secs(8);
+    while Instant::now() < deadline && !stopped {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(EngineEvent::SearchFinished { gen: 1 }) => stopped = true,
+            Ok(EngineEvent::Exited { message, .. }) => panic!("engine exited: {message}"),
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let elapsed = stopped_at.elapsed();
+    assert!(
+        stopped,
+        "go infinite did not acknowledge stop with bestmove"
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "stop took {elapsed:?}; the infinite search was not interrupted promptly"
+    );
+
+    // The engine must still accept a normal search after being stopped.
+    handle.analyze(2, START_FEN.to_owned(), ThinkLimit::Time(0.2));
+    let mut next_finished = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !next_finished {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(EngineEvent::SearchFinished { gen: 2 }) => next_finished = true,
+            Ok(EngineEvent::Exited { message, .. }) => panic!("engine exited: {message}"),
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    handle.shutdown();
+    assert!(next_finished, "search after stop did not finish");
 }
 
 /// Manual end-to-end check of the automatic installer. Downloads ~78 MB from

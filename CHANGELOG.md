@@ -4,6 +4,57 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-18
+
+### Added
+
+- **Variation tree and PGN variations**: branch from any move by playing a
+  different continuation, switch between sibling variations with the move-list
+  controls or `Up`/`Down`, promote a variation to the mainline, delete a
+  branch, and edit move comments and NAGs (`!`, `?`, `!!`, `??`, `!?`, `?!`).
+  PGN import/export now preserves nested variations, comments and NAGs, and
+  **Copy line PGN** copies the current line (including variations).
+- **Move-quality report**: the evaluation graph is classified into
+  inaccuracies, mistakes and blunders, with highlighted move-list entries,
+  best-move suggestions, ACPL/accuracy per side, a "Jump to biggest swing"
+  action and an optional accuracy toggle.
+- **Exportable analysis report**: save a Markdown or self-contained HTML report
+  with PGN headers, evaluation graph (inline SVG in HTML), key moments, engine
+  lines, saved notes and the mistake summary.
+- **Recents, bookmarks and resume**: recently opened PGN files and labelled
+  bookmarked positions (FEN) are listed in the app; the last session can be
+  resumed on startup.
+- **Board editor**: place or remove pieces, set side to move, castling rights,
+  en passant square and move counters, preview/copy the FEN and apply the
+  position to the board.
+- **Opening names and Lichess explorer**: local ECO opening names from the
+  embedded table, plus optional Lichess opening-explorer statistics with
+  disk caching and an online/offline indicator.
+- **Analysis polish**: per-FEN in-memory analysis cache restored while
+  navigating with a cached/refreshing indicator, custom thinking limits,
+  **Infinite** analysis with a **Stop** button, cancellable graph evaluation,
+  adjustable graph depth (`2`–`30`, default `12`), and distinct Syzygy
+  tablebase-hit display.
+- **Updates and diagnostics**: GitHub release update check with semver
+  comparison and platform asset selection, SHA-256-verified download to the
+  app's `updates` folder, rotating log file, **Export diagnostics**, JSON
+  configuration import/export, and optional portable mode (`--portable`,
+  `CPA_PORTABLE=1`, or a `portable.flag`/`portable.txt` next to the executable)
+  that keeps config, logs, caches and updates beside the executable.
+- **Polish**: configurable keyboard shortcuts, UI scale (`70`–`160%`),
+  high-contrast mode and a show-coordinates toggle.
+
+### Changed
+
+- `config.json` gains `graph_depth`, `recent_pgns`, `bookmarks`,
+  `last_session`, `resume_last_session`, `explorer_enabled`,
+  `ui_scale_percent`, `high_contrast`, `show_coordinates` and `shortcuts`;
+  older config files still load with defaults.
+- The evaluation graph now uses the configurable depth and a cancellable
+  worker; partial results are shown while it runs.
+- Engine analysis now supports `go infinite` with a Stop button, custom
+  time/depth limits, and per-FEN cached results that are refreshed live.
+
 ## [2.1.0] - 2026-12-16
 
 ### Added

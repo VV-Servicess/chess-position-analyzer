@@ -29,12 +29,18 @@ pub enum ThinkLimit {
     Time(f64),
     /// Search to this depth (`go depth`).
     Depth(u32),
+    /// Search until the user presses Stop (`go infinite`).
+    Infinite,
 }
 
 impl ThinkLimit {
-    /// Parse a label from [`LIMIT_CHOICES`], e.g. `"2.0 s"` or `"Depth 22"`.
+    /// Parse a label from [`LIMIT_CHOICES`], e.g. `"2.0 s"`, `"Depth 22"`,
+    /// a custom `"12.5 s"` / `"Depth 30"`, or `"Infinite"`.
     pub fn from_choice(choice: &str) -> Option<Self> {
         let choice = choice.trim();
+        if choice.eq_ignore_ascii_case("infinite") {
+            return Some(ThinkLimit::Infinite);
+        }
         if let Some(rest) = choice.strip_prefix("Depth") {
             rest.trim()
                 .parse::<u32>()
@@ -60,6 +66,16 @@ impl ThinkLimit {
                 format!("go movetime {}", (seconds * 1000.0).round() as u64)
             }
             ThinkLimit::Depth(depth) => format!("go depth {depth}"),
+            ThinkLimit::Infinite => "go infinite".to_owned(),
+        }
+    }
+
+    /// Label shown in the thinking-time picker for this limit.
+    pub fn label(self) -> String {
+        match self {
+            ThinkLimit::Time(seconds) => format!("{seconds:.1} s"),
+            ThinkLimit::Depth(depth) => format!("Depth {depth}"),
+            ThinkLimit::Infinite => "Infinite".to_owned(),
         }
     }
 }
@@ -92,6 +108,7 @@ enum Command {
         fen: String,
         limit: ThinkLimit,
     },
+    Stop,
     SetOption {
         name: String,
         value: String,
@@ -215,6 +232,12 @@ impl EngineHandle {
         let _ = self.tx.send(Command::Analyze { gen, fen, limit });
     }
 
+    /// Ask the engine to stop the current search (`stop`) without starting a
+    /// new one. The running search still reports `bestmove`.
+    pub fn stop(&self) {
+        let _ = self.tx.send(Command::Stop);
+    }
+
     /// Change a UCI option on the running engine.
     pub fn set_option(&self, name: &str, value: &str) {
         let _ = self.tx.send(Command::SetOption {
@@ -335,6 +358,9 @@ fn writer_loop(
                     Command::Button { name } => {
                         options.push(format!("setoption name {name}"));
                     }
+                    // Stop only interrupts the running search (handled below
+                    // when no newer analysis request replaces it).
+                    Command::Stop => {}
                     Command::Analyze { gen, fen, limit } => latest = Some((gen, fen, limit)),
                 }
                 match cmd_rx.try_recv() {
@@ -371,6 +397,7 @@ fn writer_loop(
                         Ok(Command::Button { name }) => {
                             options.push(format!("setoption name {name}"));
                         }
+                        Ok(Command::Stop) => {}
                         Ok(Command::Analyze { gen, fen, limit }) => {
                             latest = Some((gen, fen, limit));
                         }
@@ -452,6 +479,23 @@ mod tests {
         assert_eq!(ThinkLimit::from_choice("Depth x"), None);
         assert_eq!(ThinkLimit::from_choice("forever"), None);
         assert_eq!(ThinkLimit::from_choice("nan s"), None);
+        assert_eq!(
+            ThinkLimit::from_choice("Infinite"),
+            Some(ThinkLimit::Infinite)
+        );
+        assert_eq!(
+            ThinkLimit::from_choice("infinite"),
+            Some(ThinkLimit::Infinite)
+        );
+        // Custom times and depths are accepted.
+        assert_eq!(
+            ThinkLimit::from_choice("12.5 s"),
+            Some(ThinkLimit::Time(12.5))
+        );
+        assert_eq!(
+            ThinkLimit::from_choice("Depth 30"),
+            Some(ThinkLimit::Depth(30))
+        );
     }
 
     #[test]
@@ -459,6 +503,10 @@ mod tests {
         assert_eq!(ThinkLimit::Time(2.0).go_command(), "go movetime 2000");
         assert_eq!(ThinkLimit::Time(0.5).go_command(), "go movetime 500");
         assert_eq!(ThinkLimit::Depth(18).go_command(), "go depth 18");
+        assert_eq!(ThinkLimit::Infinite.go_command(), "go infinite");
+        assert_eq!(ThinkLimit::Infinite.label(), "Infinite");
+        assert_eq!(ThinkLimit::Time(12.5).label(), "12.5 s");
+        assert_eq!(ThinkLimit::Depth(30).label(), "Depth 30");
     }
 
     #[test]

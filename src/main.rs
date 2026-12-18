@@ -16,6 +16,7 @@ struct Cli {
     threads: Option<u32>,
     hash_mb: Option<u32>,
     flip: bool,
+    portable: bool,
     help: bool,
     version: bool,
 }
@@ -37,6 +38,8 @@ Options:
   --threads <N>      Stockfish threads (default: saved setting, initially 6)
   --hash <MB>        Stockfish hash size in MB (default: saved setting, initially 1024)
   --flip             show the board from Black's side
+  --portable         store config, logs and caches next to the executable
+                     (also enabled by CPA_PORTABLE=1 or a portable.flag file)
   -h, --help         print this help and exit
   -V, --version      print the version and exit
 ";
@@ -68,6 +71,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
                 "-h" | "--help" => cli.help = true,
                 "-V" | "--version" => cli.version = true,
                 "--flip" => cli.flip = true,
+                "--portable" => cli.portable = true,
                 "--fen" => cli.fen = Some(take_value("--fen")?),
                 "--pgn" => cli.pgn = Some(take_value("--pgn")?),
                 "--engine" => cli.engine = Some(take_value("--engine")?),
@@ -122,6 +126,8 @@ fn main() -> ExitCode {
         println!("chess-position-analyzer {VERSION}");
         return ExitCode::SUCCESS;
     }
+
+    chess_position_analyzer::paths::init_portable(cli.portable);
 
     let fen = cli.fen.and_then(|raw| match parse_fen(&raw) {
         Ok(fen) => Some(fen),

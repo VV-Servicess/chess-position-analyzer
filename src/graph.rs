@@ -1,15 +1,25 @@
 //! Batch evaluation of every position in a game for the evaluation graph.
 //!
 //! A short-lived, separate engine process evaluates each ply to a fixed depth
-//! so the interactive analysis engine is left untouched.
+//! so the interactive analysis engine is left untouched. Evaluation can be
+//! cancelled and records the engine's best move at each position for the move
+//! quality report.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use shakmaty::san::SanPlus;
+
 use crate::engine::{EngineEvent, EngineHandle, ThinkLimit};
+use crate::position::{move_from_uci, position_from_fen};
 use crate::score::Score;
+
+/// Default depth used for graph evaluation.
+pub const DEFAULT_GRAPH_DEPTH: u32 = 12;
 
 /// Maximum time one position may take during graph evaluation.
 const PER_POSITION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -21,13 +31,33 @@ pub enum GraphEvent {
         done: usize,
         total: usize,
     },
-    /// Evaluation of one ply, from the side to move's point of view.
+    /// Evaluation of one ply, from the side to move's point of view, plus the
+    /// engine's preferred move (SAN) at that position when available.
     Score {
         ply: usize,
         score: Score,
+        best: Option<String>,
     },
     Done,
+    /// The evaluation was stopped by the user or superseded.
+    Cancelled,
     Failed(String),
+}
+
+/// Handle used to stop a running graph evaluation.
+#[derive(Debug, Clone, Default)]
+pub struct GraphCancel {
+    flag: Arc<AtomicBool>,
+}
+
+impl GraphCancel {
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Relaxed)
+    }
 }
 
 /// Evaluations collected for a whole game.
@@ -37,15 +67,26 @@ pub struct GraphData {
     pub scores: Vec<Option<Score>>,
     /// Whether White is to move at each ply.
     pub white_to_move: Vec<bool>,
+    /// Engine best move (SAN) found at each ply, when reported.
+    pub best_moves: Vec<Option<String>>,
     pub complete: bool,
+    /// Depth used for this evaluation.
+    pub depth: u32,
 }
 
 impl GraphData {
     pub fn new(white_to_move: Vec<bool>) -> Self {
+        Self::with_depth(white_to_move, DEFAULT_GRAPH_DEPTH)
+    }
+
+    pub fn with_depth(white_to_move: Vec<bool>, depth: u32) -> Self {
+        let len = white_to_move.len();
         Self {
-            scores: vec![None; white_to_move.len()],
+            scores: vec![None; len],
             white_to_move,
+            best_moves: vec![None; len],
             complete: false,
+            depth,
         }
     }
 
@@ -54,6 +95,11 @@ impl GraphData {
         let score = (*self.scores.get(ply)?)?;
         let white_to_move = *self.white_to_move.get(ply)?;
         Some(score.white_pov(white_to_move))
+    }
+
+    /// Number of plies covered by the graph (moves in the evaluated line).
+    pub fn total_plies(&self) -> usize {
+        self.scores.len().saturating_sub(1)
     }
 }
 
@@ -65,8 +111,22 @@ pub fn spawn_game_evaluation(
     hash_mb: u32,
     depth: u32,
 ) -> Receiver<GraphEvent> {
+    spawn_game_evaluation_cancellable(engine_path, fens, threads, hash_mb, depth).0
+}
+
+/// Like [`spawn_game_evaluation`], also returning a [`GraphCancel`] handle.
+pub fn spawn_game_evaluation_cancellable(
+    engine_path: &Path,
+    fens: Vec<String>,
+    threads: u32,
+    hash_mb: u32,
+    depth: u32,
+) -> (Receiver<GraphEvent>, GraphCancel) {
     let (tx, rx) = mpsc::channel();
+    let cancel = GraphCancel::default();
+    let cancel_flag = Arc::clone(&cancel.flag);
     let engine_path = engine_path.to_path_buf();
+    let depth = depth.max(1);
     thread::spawn(move || {
         let total = fens.len();
         let hash = hash_mb.clamp(16, 256);
@@ -79,21 +139,38 @@ pub fn spawn_game_evaluation(
                 }
             };
 
+        let finish_cancelled = |handle: &mut EngineHandle, tx: &mpsc::Sender<GraphEvent>| {
+            handle.shutdown();
+            let _ = tx.send(GraphEvent::Cancelled);
+        };
+
         for (ply, fen) in fens.into_iter().enumerate() {
+            if cancel_flag.load(Ordering::Relaxed) {
+                finish_cancelled(&mut handle, &tx);
+                return;
+            }
             let gen = ply as u64 + 1;
-            handle.analyze(gen, fen, ThinkLimit::Depth(depth.max(1)));
+            handle.analyze(gen, fen.clone(), ThinkLimit::Depth(depth));
             let deadline = Instant::now() + PER_POSITION_TIMEOUT;
             let mut best: Option<Score> = None;
+            let mut best_uci: Option<String> = None;
             let finished;
             loop {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    finish_cancelled(&mut handle, &tx);
+                    return;
+                }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     finished = false;
                     break;
                 }
-                match engine_rx.recv_timeout(remaining.min(Duration::from_millis(250))) {
+                match engine_rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
                     Ok(EngineEvent::Info { gen: g, info }) if g == gen => {
                         if info.multipv <= 1 {
+                            if let Some(first) = info.pv.first() {
+                                best_uci = Some(first.clone());
+                            }
                             if let Some(score) = info.score {
                                 best = Some(score);
                             }
@@ -125,8 +202,27 @@ pub fn spawn_game_evaluation(
                 handle.shutdown();
                 return;
             }
+            if cancel_flag.load(Ordering::Relaxed) {
+                finish_cancelled(&mut handle, &tx);
+                return;
+            }
             if let Some(score) = best {
-                let _ = tx.send(GraphEvent::Score { ply, score });
+                let best_san = best_uci.and_then(|uci| {
+                    let pos = position_from_fen(&fen).ok()?;
+                    let mv = move_from_uci(&pos, &uci)?;
+                    Some(SanPlus::from_move(pos, mv).to_string())
+                });
+                if tx
+                    .send(GraphEvent::Score {
+                        ply,
+                        score,
+                        best: best_san,
+                    })
+                    .is_err()
+                {
+                    handle.shutdown();
+                    return;
+                }
             }
             if tx
                 .send(GraphEvent::Progress {
@@ -142,7 +238,7 @@ pub fn spawn_game_evaluation(
         handle.shutdown();
         let _ = tx.send(GraphEvent::Done);
     });
-    rx
+    (rx, cancel)
 }
 
 /// White-perspective evaluation normalised to `-1.0..=1.0` for plotting.
@@ -182,6 +278,8 @@ mod tests {
     #[test]
     fn graph_data_converts_to_white_perspective() {
         let mut data = GraphData::new(vec![true, false, true]);
+        assert_eq!(data.depth, DEFAULT_GRAPH_DEPTH);
+        assert_eq!(data.total_plies(), 2);
         data.scores[0] = Some(Score::Cp(20));
         data.scores[1] = Some(Score::Cp(-40));
         data.scores[2] = Some(Score::Mate(2));
@@ -189,6 +287,19 @@ mod tests {
         assert_eq!(data.white_score(1), Some(Score::Cp(40)));
         assert_eq!(data.white_score(2), Some(Score::Mate(2)));
         assert_eq!(data.white_score(3), None);
+        let custom = GraphData::with_depth(vec![true; 4], 18);
+        assert_eq!(custom.depth, 18);
+        assert_eq!(custom.best_moves.len(), 4);
+        assert!(custom.best_moves.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn graph_cancel_handle_is_shared() {
+        let cancel = GraphCancel::default();
+        let clone = cancel.clone();
+        assert!(!cancel.is_cancelled());
+        clone.cancel();
+        assert!(cancel.is_cancelled());
     }
 
     #[test]

@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
     self, pos2, Align, Align2, Color32, ComboBox, Context, CursorIcon, Event, FontData,
@@ -19,17 +19,33 @@ use eframe::egui::{
 use shakmaty::{Color, File, Piece, Rank, Role, Square};
 
 use crate::bootstrap::{spawn_install, BootstrapEvent};
-use crate::config::Config;
+use crate::config::{Config, SavedSession, Shortcuts};
+use crate::diagnostics;
 use crate::discovery::{discover_engines, engine_label, resolve_executable, DiscoveredEngine};
+use crate::editor::BoardEditor;
 use crate::engine::{
     EngineEvent, EngineHandle, ThinkLimit, DEFAULT_LIMIT_CHOICE, LIMIT_CHOICES, MAX_MULTIPV,
 };
+use crate::explorer::{self, ExplorerError, ExplorerEvent, ExplorerResult};
 use crate::fen::parse_fen;
-use crate::graph::{evaluation_value, ply_at_x, spawn_game_evaluation, GraphData, GraphEvent};
-use crate::pgn::{game_to_pgn, parse_pgn, PgnGame};
-use crate::position::{position_from_fen, variation_san, GameState, PV_PLIES, START_FEN};
+use crate::graph::{
+    evaluation_value, ply_at_x, spawn_game_evaluation_cancellable, GraphCancel, GraphData,
+    GraphEvent,
+};
+use crate::openings;
+use crate::pgn::{
+    current_line_to_pgn, game_to_pgn, nag_glyph, parse_pgn, pgn_to_game_state, PgnGame,
+};
+use crate::position::{
+    move_from_uci, position_from_fen, variation_san, GameState, PV_PLIES, START_FEN,
+};
+use crate::report::{self, GameReport, MoveQuality, ReportInput};
 use crate::score::Score;
 use crate::uci::{InfoUpdate, UciOption};
+use crate::update::{
+    spawn_update_check, spawn_update_download, UpdateCheck, UpdateCheckEvent, UpdateDownloadEvent,
+};
+use crate::VERSION;
 
 // --------------------------------------------------------------------------
 // Look & feel
@@ -214,14 +230,32 @@ struct SettingsDraft {
     threads: u32,
     hash_mb: u32,
     multipv: u32,
+    limit_choice: String,
     syzygy_path: String,
     board_theme: String,
     piece_theme: String,
     options: BTreeMap<String, String>,
+    graph_depth: u32,
+    explorer_enabled: bool,
+    ui_scale_percent: u32,
+    high_contrast: bool,
+    show_coordinates: bool,
+    resume_last_session: bool,
+    shortcuts: Shortcuts,
+}
+
+#[derive(Debug, Clone)]
+struct CachedAnalysis {
+    lines: Vec<Option<LineData>>,
+    best_move: Option<(Square, Square)>,
+    depth: Option<u32>,
+    nodes: Option<u64>,
+    nps: Option<u64>,
+    tb_hits: Option<u64>,
+    complete: bool,
 }
 
 const MAX_RESTART_ATTEMPTS: u32 = 3;
-const GRAPH_DEPTH: u32 = 12;
 
 // --------------------------------------------------------------------------
 // The app
@@ -277,7 +311,42 @@ pub struct AnalyzerApp {
 
     graph: Option<GraphData>,
     graph_rx: Option<Receiver<GraphEvent>>,
+    graph_cancel: Option<GraphCancel>,
     graph_progress: (usize, usize),
+
+    analysis_cache: BTreeMap<String, CachedAnalysis>,
+    analysis_from_cache: bool,
+    tb_hits: Option<u64>,
+    stopping: bool,
+
+    comment_text: String,
+    comment_node: usize,
+
+    bookmark_label: String,
+
+    show_editor: bool,
+    editor: BoardEditor,
+    editor_tool: Option<Piece>,
+    editor_ep_text: String,
+    editor_error: Option<String>,
+
+    explorer_rx: Option<Receiver<ExplorerEvent>>,
+    explorer_fen: String,
+    explorer_result: Option<ExplorerResult>,
+    explorer_error: Option<ExplorerError>,
+    explorer_offline: bool,
+
+    show_updates: bool,
+    update_rx: Option<Receiver<UpdateCheckEvent>>,
+    update_check: Option<Result<UpdateCheck, String>>,
+    update_download_rx: Option<Receiver<UpdateDownloadEvent>>,
+    update_download_stage: String,
+    update_download_progress: Option<(u64, Option<u64>)>,
+    update_downloaded: Option<PathBuf>,
+    update_error: Option<String>,
+
+    report_show_accuracy: bool,
+    ctx: Context,
 }
 
 impl AnalyzerApp {
@@ -294,12 +363,36 @@ impl AnalyzerApp {
             config.hash_mb = hash_mb;
         }
         let flipped = options.flip || config.flipped;
-        let pos = options
-            .fen
-            .as_deref()
-            .and_then(|fen| position_from_fen(fen).ok())
-            .unwrap_or_else(|| position_from_fen(START_FEN).expect("valid start FEN"));
-        let state = GameState::new(pos, flipped);
+
+        // Determine the starting position: explicit FEN, then --pgn (below),
+        // then a resumable last session, otherwise the standard start.
+        let mut state = None;
+        let pgn_headers = Vec::new();
+        if options.fen.is_none() && options.pgn.is_none() && config.resume_last_session {
+            if let Some(session) = config.last_session.as_ref() {
+                if let Ok(pos) = position_from_fen(&session.start_fen) {
+                    let mut resumed = GameState::new(pos, flipped);
+                    for uci in &session.moves {
+                        let Some(mv) = move_from_uci(&resumed.pos, uci) else {
+                            break;
+                        };
+                        if !resumed.play_move(mv) {
+                            break;
+                        }
+                    }
+                    resumed.go_to_ply(session.ply);
+                    state = Some(resumed);
+                }
+            }
+        }
+        let state = state.unwrap_or_else(|| {
+            let pos = options
+                .fen
+                .as_deref()
+                .and_then(|fen| position_from_fen(fen).ok())
+                .unwrap_or_else(|| position_from_fen(START_FEN).expect("valid start FEN"));
+            GameState::new(pos, flipped)
+        });
         let fen_text = state.fen();
         let limit_choice = if ThinkLimit::from_choice(&config.limit_choice).is_some() {
             config.limit_choice.clone()
@@ -334,11 +427,11 @@ impl AnalyzerApp {
             depth: None,
             nodes: None,
             nps: None,
-            limit_choice,
+            limit_choice: limit_choice.clone(),
             threads,
             hash_mb,
             multipv,
-            config,
+            config: config.clone(),
             bootstrap_rx: None,
             bootstrap_stage: String::new(),
             bootstrap_progress: None,
@@ -350,21 +443,64 @@ impl AnalyzerApp {
                 threads,
                 hash_mb,
                 multipv,
-                syzygy_path: String::new(),
-                board_theme: String::new(),
-                piece_theme: String::new(),
+                limit_choice: limit_choice.clone(),
+                syzygy_path: config.syzygy_path.clone().unwrap_or_default(),
+                board_theme: config.board_theme.clone(),
+                piece_theme: config.piece_theme.clone(),
                 options: BTreeMap::new(),
+                graph_depth: config.graph_depth,
+                explorer_enabled: config.explorer_enabled,
+                ui_scale_percent: config.ui_scale_percent,
+                high_contrast: config.high_contrast,
+                show_coordinates: config.show_coordinates,
+                resume_last_session: config.resume_last_session,
+                shortcuts: config.shortcuts.clone(),
             },
             pgn_games: Vec::new(),
             pgn_index: 0,
-            pgn_headers: Vec::new(),
+            pgn_headers,
             move_input: String::new(),
             note_fen,
             note_text,
             graph: None,
             graph_rx: None,
+            graph_cancel: None,
             graph_progress: (0, 0),
+            analysis_cache: BTreeMap::new(),
+            analysis_from_cache: false,
+            tb_hits: None,
+            stopping: false,
+            comment_text: String::new(),
+            comment_node: 0,
+            bookmark_label: String::new(),
+            show_editor: false,
+            editor: BoardEditor::starting(),
+            editor_tool: None,
+            editor_ep_text: String::new(),
+            editor_error: None,
+            explorer_rx: None,
+            explorer_fen: String::new(),
+            explorer_result: None,
+            explorer_error: None,
+            explorer_offline: false,
+            show_updates: false,
+            update_rx: None,
+            update_check: None,
+            update_download_rx: None,
+            update_download_stage: String::new(),
+            update_download_progress: None,
+            update_downloaded: None,
+            update_error: None,
+            report_show_accuracy: true,
+            ctx: cc.egui_ctx.clone(),
         };
+        app.ctx
+            .set_zoom_factor(app.config.ui_scale_percent as f32 / 100.0);
+        app.apply_visual_preferences();
+        diagnostics::info(&format!(
+            "started version {VERSION}; portable={}",
+            crate::paths::is_portable()
+        ));
 
         if let Some(text) = options.pgn.as_deref() {
             app.load_pgn(text);
@@ -435,6 +571,8 @@ impl AnalyzerApp {
         self.depth = None;
         self.nodes = None;
         self.nps = None;
+        self.tb_hits = None;
+        self.stopping = false;
         let path_string = path.to_string_lossy().into_owned();
         match EngineHandle::spawn(path, self.threads, self.hash_mb, self.multipv) {
             Ok((handle, events)) => {
@@ -472,10 +610,15 @@ impl AnalyzerApp {
         self.engine_events = None;
         self.engine_ready = false;
         self.pending_restart = None;
+        if let Some(cancel) = self.graph_cancel.take() {
+            cancel.cancel();
+        }
+        self.graph_rx = None;
         if let Some(mut handle) = self.engine.take() {
             handle.shutdown();
         }
         self.thinking = false;
+        self.stopping = false;
     }
 
     /// Switch to the engine at `path`, remember it, and start analysing.
@@ -589,14 +732,63 @@ impl AnalyzerApp {
         ThinkLimit::from_choice(&self.limit_choice).unwrap_or(ThinkLimit::Time(2.0))
     }
 
+    fn save_analysis_cache(&mut self, complete: bool) {
+        let fen = self.state.fen();
+        let entry = CachedAnalysis {
+            lines: self.lines.clone(),
+            best_move: self.best_move,
+            depth: self.depth,
+            nodes: self.nodes,
+            nps: self.nps,
+            tb_hits: self.tb_hits,
+            complete,
+        };
+        self.analysis_cache.insert(fen, entry);
+    }
+
+    fn stop_analysis(&mut self) {
+        if !self.thinking {
+            return;
+        }
+        if let Some(engine) = self.engine.as_ref() {
+            engine.stop();
+            self.stopping = true;
+            self.status = "Stopping...".to_owned();
+            self.status_is_error = false;
+        }
+    }
+
     fn request_analysis(&mut self) {
-        self.lines = vec![None; self.multipv as usize];
-        self.best_move = None;
+        self.request_explorer(false);
+        self.gen += 1;
+        self.stopping = false;
+        self.analysis_from_cache = false;
+        let fen = self.state.fen();
+        if let Some(cached) = self.analysis_cache.get(&fen).cloned() {
+            let mut lines = cached.lines;
+            lines.resize(self.multipv as usize, None);
+            self.lines = lines;
+            self.best_move = cached.best_move;
+            self.depth = cached.depth;
+            self.nodes = cached.nodes;
+            self.nps = cached.nps;
+            self.tb_hits = cached.tb_hits;
+            self.analysis_from_cache = true;
+        } else {
+            self.lines = vec![None; self.multipv as usize];
+            self.best_move = None;
+            self.depth = None;
+            self.nodes = None;
+            self.nps = None;
+            self.tb_hits = None;
+        }
         if self.state.is_game_over() {
             self.thinking = false;
             self.depth = None;
             self.nodes = None;
             self.nps = None;
+            self.tb_hits = None;
+            self.analysis_from_cache = false;
             self.status = "Game over - nothing to analyse.".to_owned();
             self.status_is_error = false;
             return;
@@ -616,14 +808,15 @@ impl AnalyzerApp {
             self.status_is_error = false;
             return;
         }
-        self.gen += 1;
         self.thinking = true;
-        self.depth = None;
-        self.nodes = None;
-        self.nps = None;
-        self.status = "thinking...".to_owned();
+        let limit = self.current_limit();
+        self.status = if self.analysis_from_cache {
+            "refreshing cached analysis...".to_owned()
+        } else {
+            "thinking...".to_owned()
+        };
         self.status_is_error = false;
-        engine.analyze(self.gen, self.state.fen(), self.current_limit());
+        engine.analyze(self.gen, fen, limit);
     }
 
     fn poll_engine(&mut self) {
@@ -658,7 +851,10 @@ impl AnalyzerApp {
                 EngineEvent::SearchFinished { gen } => {
                     if gen == self.gen {
                         self.thinking = false;
+                        self.stopping = false;
+                        self.analysis_from_cache = false;
                         self.restart_failures = 0;
+                        self.save_analysis_cache(true);
                     }
                 }
                 EngineEvent::Exited { message, .. } => {
@@ -796,6 +992,12 @@ impl AnalyzerApp {
         if let Some(nps) = info.nps {
             self.nps = Some(nps);
         }
+        if let Some(hits) = info.tbhits {
+            self.tb_hits = Some(hits);
+        }
+        if index == 0 {
+            self.save_analysis_cache(false);
+        }
 
         let mut bits = Vec::new();
         if let Some(depth) = self.depth {
@@ -837,12 +1039,48 @@ impl AnalyzerApp {
             threads: self.threads,
             hash_mb: self.hash_mb,
             multipv: self.multipv,
+            limit_choice: self.limit_choice.clone(),
             syzygy_path: self.config.syzygy_path.clone().unwrap_or_default(),
             board_theme: self.config.board_theme.clone(),
             piece_theme: self.config.piece_theme.clone(),
             options,
+            graph_depth: self.config.graph_depth,
+            explorer_enabled: self.config.explorer_enabled,
+            ui_scale_percent: self.config.ui_scale_percent,
+            high_contrast: self.config.high_contrast,
+            show_coordinates: self.config.show_coordinates,
+            resume_last_session: self.config.resume_last_session,
+            shortcuts: self.config.shortcuts.clone(),
         };
         self.show_settings = true;
+    }
+
+    fn apply_visual_preferences(&self) {
+        let scale = self.config.ui_scale_percent as f32 / 100.0;
+        self.ctx.set_zoom_factor(scale);
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = BG;
+        visuals.window_fill = PANEL;
+        visuals.extreme_bg_color = PANEL_DARK;
+        visuals.faint_bg_color = Color32::from_rgb(0x2c, 0x2c, 0x36);
+        visuals.override_text_color = Some(FG);
+        visuals.selection.bg_fill = Color32::from_rgb(0x3a, 0x5a, 0x8a);
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x2e, 0x2e, 0x38);
+        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x2e, 0x2e, 0x38);
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x3a, 0x3a, 0x48);
+        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x3a, 0x3a, 0x48);
+        visuals.widgets.active.bg_fill = Color32::from_rgb(0x44, 0x44, 0x56);
+        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(0x44, 0x44, 0x56);
+        if self.config.high_contrast {
+            visuals.override_text_color = Some(Color32::WHITE);
+            visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x10, 0x10, 0x16);
+            visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x14, 0x14, 0x1c);
+            visuals.widgets.inactive.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+            visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x30, 0x40, 0x58);
+            visuals.widgets.hovered.fg_stroke = Stroke::new(2.0, Color32::WHITE);
+            visuals.selection.bg_fill = Color32::from_rgb(0x4a, 0x7a, 0xc0);
+        }
+        self.ctx.set_visuals(visuals);
     }
 
     fn apply_settings(&mut self, draft: SettingsDraft) {
@@ -852,10 +1090,14 @@ impl AnalyzerApp {
         if self.lines.len() != self.multipv as usize {
             self.lines.resize(self.multipv as usize, None);
         }
+        if ThinkLimit::from_choice(&draft.limit_choice).is_some() {
+            self.limit_choice = draft.limit_choice.trim().to_owned();
+        }
         let syzygy = draft.syzygy_path.trim().to_owned();
         self.config.threads = self.threads;
         self.config.hash_mb = self.hash_mb;
         self.config.multipv = self.multipv;
+        self.config.limit_choice = self.limit_choice.clone();
         self.config.syzygy_path = if syzygy.is_empty() {
             None
         } else {
@@ -863,11 +1105,26 @@ impl AnalyzerApp {
         };
         self.config.board_theme = board_palette(&draft.board_theme).key.to_owned();
         self.config.piece_theme = piece_palette(&draft.piece_theme).key.to_owned();
+        self.config.graph_depth = draft.graph_depth.clamp(
+            crate::config::MIN_GRAPH_DEPTH,
+            crate::config::MAX_GRAPH_DEPTH,
+        );
+        self.config.explorer_enabled = draft.explorer_enabled;
+        self.config.ui_scale_percent = draft.ui_scale_percent.clamp(
+            crate::config::MIN_UI_SCALE_PERCENT,
+            crate::config::MAX_UI_SCALE_PERCENT,
+        );
+        self.config.high_contrast = draft.high_contrast;
+        self.config.show_coordinates = draft.show_coordinates;
+        self.config.resume_last_session = draft.resume_last_session;
+        self.config.shortcuts = draft.shortcuts.clone();
+        self.config.shortcuts.normalize();
         for (name, value) in &draft.options {
             if !is_core_option(name) {
                 self.config.uci_options.insert(name.clone(), value.clone());
             }
         }
+        self.apply_visual_preferences();
         self.save_config();
 
         if self.engine.is_some() && self.engine_ready {
@@ -890,6 +1147,7 @@ impl AnalyzerApp {
                 self.state.set_position(pos);
                 self.fen_text = fen;
                 self.pgn_headers.clear();
+                self.comment_node = usize::MAX;
                 self.clear_graph();
                 self.sync_note();
                 self.request_analysis();
@@ -937,6 +1195,7 @@ impl AnalyzerApp {
         self.fen_text = self.state.fen();
         self.sync_note();
         self.request_analysis();
+        self.save_config();
     }
 
     fn sync_after_new_move(&mut self) {
@@ -944,6 +1203,7 @@ impl AnalyzerApp {
         self.clear_graph();
         self.sync_note();
         self.request_analysis();
+        self.save_config();
     }
 
     fn undo(&mut self) {
@@ -977,6 +1237,7 @@ impl AnalyzerApp {
         self.state.set_position(pos);
         self.fen_text = self.state.fen();
         self.pgn_headers.clear();
+        self.comment_node = usize::MAX;
         self.move_input.clear();
         self.clear_graph();
         self.sync_note();
@@ -994,7 +1255,15 @@ impl AnalyzerApp {
         match std::fs::read(&path) {
             Ok(bytes) => {
                 let text = String::from_utf8_lossy(&bytes).into_owned();
-                self.load_pgn(&text);
+                let label = parse_pgn(&text)
+                    .ok()
+                    .and_then(|games| games.first().map(|g| g.label()))
+                    .unwrap_or_default();
+                let display = path.to_string_lossy().into_owned();
+                if self.load_pgn(&text) {
+                    self.config.remember_pgn(&display, &label);
+                    self.save_config();
+                }
             }
             Err(error) => {
                 self.status = format!("Could not read {}: {error}", path.display());
@@ -1005,7 +1274,9 @@ impl AnalyzerApp {
 
     fn paste_pgn(&mut self) {
         match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
-            Ok(text) => self.load_pgn(&text),
+            Ok(text) => {
+                self.load_pgn(&text);
+            }
             Err(_) => {
                 self.status = "Clipboard is empty or unavailable.".to_owned();
                 self.status_is_error = true;
@@ -1013,8 +1284,9 @@ impl AnalyzerApp {
         }
     }
 
-    /// Parse all games in `text` and show the first one.
-    fn load_pgn(&mut self, text: &str) {
+    /// Parse all games in `text` and show the first one. Returns whether any
+    /// game was loaded.
+    fn load_pgn(&mut self, text: &str) -> bool {
         match parse_pgn(text) {
             Ok(games) => {
                 let count = games.len();
@@ -1030,10 +1302,12 @@ impl AnalyzerApp {
                     self.status = format!("Loaded PGN game ({first_moves} moves).");
                 }
                 self.status_is_error = false;
+                true
             }
             Err(message) => {
                 self.status = format!("Could not read PGN: {message}");
                 self.status_is_error = true;
+                false
             }
         }
     }
@@ -1043,15 +1317,15 @@ impl AnalyzerApp {
             return;
         };
         self.pgn_index = index;
+        let flipped = self.state.flipped;
         self.pgn_headers = game.headers.clone();
-        self.state = GameState::new(game.start.clone(), self.state.flipped);
-        for mv in &game.moves {
-            self.state.play_move(mv.mv);
-        }
+        self.state = pgn_to_game_state(&game, flipped);
         self.fen_text = self.state.fen();
+        self.move_input.clear();
         self.clear_graph();
         self.sync_note();
         self.request_analysis();
+        self.save_config();
     }
 
     fn save_pgn_file(&mut self) {
@@ -1142,6 +1416,18 @@ impl AnalyzerApp {
         self.config.hash_mb = self.hash_mb;
         self.config.multipv = self.multipv;
         self.config.flipped = self.state.flipped;
+        if self.config.resume_last_session {
+            self.config.last_session = Some(SavedSession {
+                start_fen: self.state.start_fen(),
+                moves: self
+                    .state
+                    .move_list()
+                    .iter()
+                    .map(|record| record.uci.clone())
+                    .collect(),
+                ply: self.state.ply(),
+            });
+        }
         let _ = self.config.save_default();
     }
 
@@ -1159,9 +1445,20 @@ impl AnalyzerApp {
     }
 
     fn clear_graph(&mut self) {
+        if let Some(cancel) = self.graph_cancel.take() {
+            cancel.cancel();
+        }
         self.graph = None;
         self.graph_rx = None;
         self.graph_progress = (0, 0);
+    }
+
+    fn cancel_graph_eval(&mut self) {
+        if let Some(cancel) = self.graph_cancel.take() {
+            cancel.cancel();
+        }
+        self.status = "Cancelling game evaluation...".to_owned();
+        self.status_is_error = false;
     }
 
     fn start_graph_eval(&mut self) {
@@ -1186,16 +1483,14 @@ impl AnalyzerApp {
         let white_to_move: Vec<bool> = (0..fens.len())
             .map(|ply| self.state.white_to_move_at(ply))
             .collect();
-        self.graph = Some(GraphData::new(white_to_move));
+        let depth = self.config.graph_depth;
+        self.graph = Some(GraphData::with_depth(white_to_move, depth));
         self.graph_progress = (0, fens.len());
-        self.graph_rx = Some(spawn_game_evaluation(
-            &path,
-            fens,
-            self.threads,
-            self.hash_mb,
-            GRAPH_DEPTH,
-        ));
-        self.status = "Evaluating game for the graph...".to_owned();
+        let (rx, cancel) =
+            spawn_game_evaluation_cancellable(&path, fens, self.threads, self.hash_mb, depth);
+        self.graph_rx = Some(rx);
+        self.graph_cancel = Some(cancel);
+        self.status = format!("Evaluating game for the graph (depth {depth})...");
         self.status_is_error = false;
     }
 
@@ -1209,10 +1504,13 @@ impl AnalyzerApp {
         for event in events {
             match event {
                 GraphEvent::Progress { done, total } => self.graph_progress = (done, total),
-                GraphEvent::Score { ply, score } => {
+                GraphEvent::Score { ply, score, best } => {
                     if let Some(graph) = self.graph.as_mut() {
                         if ply < graph.scores.len() {
                             graph.scores[ply] = Some(score);
+                            if ply < graph.best_moves.len() {
+                                graph.best_moves[ply] = best;
+                            }
                         }
                     }
                 }
@@ -1221,15 +1519,561 @@ impl AnalyzerApp {
                         graph.complete = true;
                     }
                     self.graph_rx = None;
+                    self.graph_cancel = None;
                     self.status = "Game evaluation complete.".to_owned();
                     self.status_is_error = false;
                 }
                 GraphEvent::Failed(message) => {
                     self.graph_rx = None;
+                    self.graph_cancel = None;
                     self.graph = None;
                     self.status = format!("Game evaluation failed: {message}");
                     self.status_is_error = true;
                 }
+                GraphEvent::Cancelled => {
+                    self.graph_rx = None;
+                    self.graph_cancel = None;
+                    self.status = "Game evaluation cancelled.".to_owned();
+                    self.status_is_error = false;
+                }
+            }
+        }
+    }
+
+    // -- variations, comments and line export -----------------------------
+
+    fn step_variation(&mut self, delta: i32) {
+        let siblings = self.state.siblings_of_current().to_vec();
+        if siblings.len() < 2 {
+            return;
+        }
+        let current = self.state.cursor_node();
+        let Some(pos) = siblings.iter().position(|&node| node == current) else {
+            return;
+        };
+        let len = siblings.len() as i32;
+        let next = ((pos as i32 + delta).rem_euclid(len)) as usize;
+        let target = siblings[next];
+        if self.state.show_node_index(target) {
+            self.sync_after_navigation();
+        }
+    }
+
+    fn promote_current(&mut self) {
+        let node = self.state.cursor_node();
+        if node == 0 {
+            return;
+        }
+        if self.state.mainline_index_of(node).is_some() {
+            self.status = "This line is already the mainline.".to_owned();
+            self.status_is_error = false;
+            return;
+        }
+        if self.state.promote_to_mainline(node) {
+            self.status = "Promoted the current line to the mainline.".to_owned();
+            self.status_is_error = false;
+            self.fen_text = self.state.fen();
+            self.save_config();
+        }
+    }
+
+    fn delete_current_branch(&mut self) {
+        let node = self.state.cursor_node();
+        let Some(parent) = self.state.parent_of(node) else {
+            return;
+        };
+        if !self.state.show_node_index(parent) {
+            return;
+        }
+        if self.state.delete_branch(node) {
+            self.status = "Deleted the variation branch.".to_owned();
+            self.status_is_error = false;
+            self.sync_after_navigation();
+        } else {
+            self.status = "Could not delete that branch.".to_owned();
+            self.status_is_error = true;
+        }
+    }
+
+    fn sync_comment(&mut self) {
+        let node = self.state.cursor_node();
+        if self.comment_node != node {
+            self.comment_node = node;
+            self.comment_text = self.state.comment_at(node).to_owned();
+        }
+    }
+
+    fn toggle_nag(&mut self, nag: &str) {
+        let node = self.state.cursor_node();
+        if node == 0 {
+            return;
+        }
+        let mut nags = self.state.nags_at(node).to_vec();
+        if let Some(pos) = nags.iter().position(|existing| existing == nag) {
+            nags.remove(pos);
+        } else {
+            nags.push(nag.to_owned());
+        }
+        self.state.set_nags_at(node, nags);
+        self.save_config();
+    }
+
+    fn copy_current_line_pgn(&mut self) {
+        let pgn = current_line_to_pgn(&self.state, &self.pgn_headers);
+        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(pgn)) {
+            Ok(()) => {
+                self.status = "Current line copied as PGN.".to_owned();
+                self.status_is_error = false;
+            }
+            Err(error) => {
+                self.status = format!("Could not copy PGN: {error}");
+                self.status_is_error = true;
+            }
+        }
+    }
+
+    // -- report ------------------------------------------------------------
+
+    fn mainline_sans(&self) -> Vec<String> {
+        self.state
+            .move_list()
+            .iter()
+            .map(|record| record.san.clone())
+            .collect()
+    }
+
+    fn export_report(&mut self, html: bool) {
+        if self.graph.is_none() {
+            self.status = "Evaluate the game first to build a move-quality report.".to_owned();
+            self.status_is_error = true;
+            return;
+        }
+        let sans = self.mainline_sans();
+        let Some(graph) = self.graph.as_ref() else {
+            return;
+        };
+        let report = GameReport::build(&sans, graph);
+        let engine_lines: Vec<String> = self
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| {
+                line.as_ref().map(|line| {
+                    format!(
+                        "{}: {} {}",
+                        i + 1,
+                        line.score.format_white(self.state.white_to_move()),
+                        line.san
+                    )
+                })
+            })
+            .collect();
+        let notes: Vec<(String, String)> = self
+            .config
+            .notes
+            .iter()
+            .map(|(fen, note)| (fen.clone(), note.clone()))
+            .collect();
+        let generated = diagnostics::timestamp_utc(SystemTime::now());
+        let start_fen = self.state.start_fen();
+        let input = ReportInput {
+            headers: &self.pgn_headers,
+            start_fen: &start_fen,
+            sans: &sans,
+            graph: self.graph.as_ref(),
+            report: Some(&report),
+            notes: &notes,
+            engine_lines: &engine_lines,
+            generated: &generated,
+        };
+        let (body, default_name) = if html {
+            (report::render_html(&input), "analysis-report.html")
+        } else {
+            (report::render_markdown(&input), "analysis-report.md")
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export analysis report")
+            .set_file_name(default_name)
+            .save_file()
+        else {
+            return;
+        };
+        match std::fs::write(&path, body) {
+            Ok(()) => {
+                self.status = format!("Report saved to {}.", path.display());
+                self.status_is_error = false;
+            }
+            Err(error) => {
+                self.status = format!("Could not save report: {error}");
+                self.status_is_error = true;
+            }
+        }
+    }
+
+    fn jump_to_biggest_swing(&mut self) {
+        let sans = self.mainline_sans();
+        let Some(graph) = self.graph.as_ref() else {
+            self.status = "Evaluate the game first to find the biggest swing.".to_owned();
+            self.status_is_error = true;
+            return;
+        };
+        let report = GameReport::build(&sans, graph);
+        if let Some(mistake) = report.mistakes().first() {
+            let ply = mistake.index + 1;
+            self.navigate_to(ply);
+        } else {
+            self.status = "No inaccuracies, mistakes or blunders found.".to_owned();
+            self.status_is_error = false;
+        }
+    }
+
+    // -- recents and bookmarks --------------------------------------------
+
+    fn open_recent_pgn(&mut self, raw_path: &str) {
+        match std::fs::read_to_string(raw_path) {
+            Ok(text) => {
+                let label = parse_pgn(&text)
+                    .ok()
+                    .and_then(|games| games.first().map(|g| g.label()))
+                    .unwrap_or_default();
+                if self.load_pgn(&text) {
+                    self.config.remember_pgn(raw_path, &label);
+                    self.save_config();
+                }
+            }
+            Err(error) => {
+                self.status = format!("Could not read {raw_path}: {error}");
+                self.status_is_error = true;
+            }
+        }
+    }
+
+    fn add_current_bookmark(&mut self) {
+        let fen = self.state.fen();
+        let label = if self.bookmark_label.trim().is_empty() {
+            let opening = openings::lookup_uci(&self.state.current_line_uci())
+                .map(|o| o.name.to_owned())
+                .unwrap_or_default();
+            if opening.is_empty() {
+                "Saved position".to_owned()
+            } else {
+                opening
+            }
+        } else {
+            self.bookmark_label.trim().to_owned()
+        };
+        self.config.add_bookmark(&fen, &label);
+        self.bookmark_label.clear();
+        self.save_config();
+        self.status = "Position saved to bookmarks.".to_owned();
+        self.status_is_error = false;
+    }
+
+    fn load_bookmark(&mut self, fen: &str) {
+        match position_from_fen(fen) {
+            Ok(pos) => {
+                self.state.set_position(pos);
+                self.fen_text = self.state.fen();
+                self.pgn_headers.clear();
+                self.clear_graph();
+                self.comment_node = usize::MAX;
+                self.sync_note();
+                self.request_analysis();
+                self.save_config();
+            }
+            Err(error) => {
+                self.status = format!("Could not load saved position: {error}");
+                self.status_is_error = true;
+            }
+        }
+    }
+
+    // -- board editor ------------------------------------------------------
+
+    fn open_editor(&mut self) {
+        self.editor =
+            BoardEditor::from_chess(&self.state.pos).unwrap_or_else(|_| BoardEditor::empty());
+        self.editor_ep_text = self
+            .editor
+            .ep_square
+            .map(|square| square.to_string())
+            .unwrap_or_default();
+        self.editor_tool = None;
+        self.editor_error = None;
+        self.show_editor = true;
+    }
+
+    fn editor_apply_ep_from_text(&mut self) {
+        let text = self.editor_ep_text.trim();
+        if text.is_empty() {
+            self.editor.ep_square = None;
+            return;
+        }
+        match Square::from_ascii(text.as_bytes()) {
+            Ok(square) => self.editor.ep_square = Some(square),
+            Err(_) => {
+                self.editor_ep_text.clear();
+                self.editor.ep_square = None;
+            }
+        }
+    }
+
+    fn apply_editor(&mut self) {
+        self.editor_apply_ep_from_text();
+        match self.editor.to_position() {
+            Ok(pos) => {
+                self.state.set_position(pos);
+                self.fen_text = self.state.fen();
+                self.pgn_headers.clear();
+                self.clear_graph();
+                self.comment_node = usize::MAX;
+                self.editor_error = None;
+                self.show_editor = false;
+                self.sync_note();
+                self.request_analysis();
+                self.save_config();
+                self.status = "Board position applied.".to_owned();
+                self.status_is_error = false;
+            }
+            Err(message) => self.editor_error = Some(message),
+        }
+    }
+
+    // -- opening explorer --------------------------------------------------
+
+    fn request_explorer(&mut self, force: bool) {
+        if !self.config.explorer_enabled {
+            return;
+        }
+        let fen = self.state.fen();
+        if self.explorer_rx.is_some() {
+            return;
+        }
+        if !force
+            && self.explorer_fen == fen
+            && (self.explorer_result.is_some() || self.explorer_error.is_some())
+        {
+            return;
+        }
+        self.explorer_fen = fen.clone();
+        self.explorer_result = None;
+        self.explorer_error = None;
+        self.explorer_rx = Some(explorer::spawn_explorer_lookup(fen, force));
+    }
+
+    fn poll_explorer(&mut self) {
+        let mut events = Vec::new();
+        if let Some(rx) = &self.explorer_rx {
+            while let Ok(event) = rx.try_recv() {
+                events.push(event);
+            }
+        }
+        let mut finished = false;
+        for event in events {
+            finished = true;
+            if event.fen != self.state.fen() {
+                self.explorer_result = None;
+                self.explorer_error = None;
+                continue;
+            }
+            match event.result {
+                Ok(result) => {
+                    self.explorer_offline = false;
+                    self.explorer_error = None;
+                    self.explorer_result = Some(result);
+                }
+                Err(error) => {
+                    self.explorer_offline = error.offline;
+                    self.explorer_result = None;
+                    self.explorer_error = Some(error);
+                }
+            }
+        }
+        if finished {
+            self.explorer_rx = None;
+            if self.config.explorer_enabled && self.explorer_fen != self.state.fen() {
+                self.explorer_fen.clear();
+                self.request_explorer(false);
+            }
+        }
+    }
+
+    fn play_explorer_move(&mut self, uci: &str) {
+        if let Some(mv) = move_from_uci(&self.state.pos, uci) {
+            if self.state.play_move(mv) {
+                self.sync_after_new_move();
+            }
+        } else {
+            self.status = "That explorer move is not legal here.".to_owned();
+            self.status_is_error = true;
+        }
+    }
+
+    // -- updates, diagnostics and config exchange -------------------------
+
+    fn start_update_check(&mut self) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        self.update_check = None;
+        self.update_error = None;
+        self.update_rx = Some(spawn_update_check(VERSION.to_owned()));
+    }
+
+    fn poll_updates(&mut self) {
+        let mut events = Vec::new();
+        if let Some(rx) = &self.update_rx {
+            while let Ok(event) = rx.try_recv() {
+                events.push(event);
+            }
+        }
+        for event in events {
+            match event {
+                UpdateCheckEvent::Finished(result) => {
+                    self.update_rx = None;
+                    match result {
+                        Ok(check) => {
+                            self.update_error = None;
+                            self.update_check = Some(Ok(check));
+                        }
+                        Err(error) => {
+                            self.update_error = Some(error);
+                            self.update_check = None;
+                        }
+                    }
+                }
+            }
+        }
+        let mut download_events = Vec::new();
+        if let Some(rx) = &self.update_download_rx {
+            while let Ok(event) = rx.try_recv() {
+                download_events.push(event);
+            }
+        }
+        for event in download_events {
+            match event {
+                UpdateDownloadEvent::Stage(stage) => self.update_download_stage = stage,
+                UpdateDownloadEvent::Download { downloaded, total } => {
+                    self.update_download_progress = Some((downloaded, total));
+                }
+                UpdateDownloadEvent::Done(path) => {
+                    self.update_download_rx = None;
+                    self.update_download_progress = None;
+                    self.update_download_stage = "Verified download complete".to_owned();
+                    self.update_downloaded = Some(path);
+                }
+                UpdateDownloadEvent::Failed(message) => {
+                    self.update_download_rx = None;
+                    self.update_download_progress = None;
+                    self.update_error = Some(message);
+                }
+            }
+        }
+    }
+
+    fn start_update_download(&mut self, asset: crate::bootstrap::ReleaseAsset) {
+        if self.update_download_rx.is_some() {
+            return;
+        }
+        self.update_error = None;
+        self.update_downloaded = None;
+        self.update_download_progress = None;
+        self.update_download_stage = "Starting verified download...".to_owned();
+        self.update_download_rx = Some(spawn_update_download(asset));
+    }
+
+    fn export_diagnostics(&mut self) {
+        let default_name = "chess-position-analyzer-diagnostics.txt";
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export diagnostics")
+            .set_file_name(default_name)
+            .save_file()
+        else {
+            return;
+        };
+        let extra = format!(
+            "Engine: {}\nEngine ready: {}\nStatus: {}\nSelected engine: {}\nAnalysis cache entries: {}\nGraph loaded: {}\nMultiPV: {}\nThreads: {}\nHash MB: {}\nLimit: {}\n",
+            self.engine_name.as_deref().unwrap_or("unknown"),
+            self.engine_ready,
+            self.status,
+            self.selected_engine
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "none".to_owned()),
+            self.analysis_cache.len(),
+            self.graph.is_some(),
+            self.multipv,
+            self.threads,
+            self.hash_mb,
+            self.limit_choice,
+        );
+        match diagnostics::write_report(&path, &extra) {
+            Ok(()) => {
+                self.status = format!("Diagnostics saved to {}.", path.display());
+                self.status_is_error = false;
+            }
+            Err(error) => {
+                self.status = error;
+                self.status_is_error = true;
+            }
+        }
+    }
+
+    fn export_config(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export configuration")
+            .set_file_name("chess-position-analyzer-config.json")
+            .save_file()
+        else {
+            return;
+        };
+        self.save_config();
+        match self.config.export_to(&path) {
+            Ok(()) => {
+                self.status = format!("Configuration saved to {}.", path.display());
+                self.status_is_error = false;
+            }
+            Err(error) => {
+                self.status = error;
+                self.status_is_error = true;
+            }
+        }
+    }
+
+    fn import_config(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Import configuration")
+            .add_filter("JSON", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+        match Config::import_from(&path) {
+            Ok(mut cfg) => {
+                cfg.normalize();
+                self.threads = cfg.threads;
+                self.hash_mb = cfg.hash_mb;
+                self.multipv = cfg.multipv.clamp(1, MAX_MULTIPV);
+                self.limit_choice = if ThinkLimit::from_choice(&cfg.limit_choice).is_some() {
+                    cfg.limit_choice.clone()
+                } else {
+                    DEFAULT_LIMIT_CHOICE.to_owned()
+                };
+                cfg.limit_choice = self.limit_choice.clone();
+                self.lines.resize(self.multipv as usize, None);
+                self.config = cfg;
+                self.apply_visual_preferences();
+                self.save_config();
+                if self.engine.is_some() && self.engine_ready {
+                    self.apply_saved_options();
+                }
+                self.request_analysis();
+                self.status = format!("Configuration imported from {}.", path.display());
+                self.status_is_error = false;
+            }
+            Err(error) => {
+                self.status = format!("Could not import configuration: {error}");
+                self.status_is_error = true;
             }
         }
     }
@@ -1237,15 +2081,16 @@ impl AnalyzerApp {
     // -- keyboard --------------------------------------------------------
 
     fn handle_shortcuts(&mut self, ctx: &Context) {
-        if self.show_settings {
+        if self.show_settings || self.show_editor || self.show_updates {
             return;
         }
         let wants_keyboard = ctx.egui_wants_keyboard_input();
         if wants_keyboard {
             return;
         }
-        let (escape, flip, backspace, paste, enter, left, right, home, end, typed) =
-            ctx.input(|i| {
+        let shortcuts = self.config.shortcuts.clone();
+        let (escape, flip, undo, redo, start, end, next_var, prev_var, paste, enter, typed) = ctx
+            .input(|i| {
                 let mut typed = String::new();
                 for event in &i.events {
                     if let Event::Text(text) = event {
@@ -1254,14 +2099,15 @@ impl AnalyzerApp {
                 }
                 (
                     i.key_pressed(Key::Escape),
-                    i.key_pressed(Key::F),
-                    i.key_pressed(Key::Backspace),
+                    binding_pressed(i, &shortcuts.flip),
+                    binding_pressed(i, &shortcuts.undo),
+                    binding_pressed(i, &shortcuts.redo),
+                    binding_pressed(i, &shortcuts.start),
+                    binding_pressed(i, &shortcuts.end),
+                    binding_pressed(i, &shortcuts.next_variation),
+                    binding_pressed(i, &shortcuts.prev_variation),
                     i.modifiers.command && i.key_pressed(Key::V),
                     i.key_pressed(Key::Enter),
-                    i.key_pressed(Key::ArrowLeft),
-                    i.key_pressed(Key::ArrowRight),
-                    i.key_pressed(Key::Home),
-                    i.key_pressed(Key::End),
                     typed,
                 )
             });
@@ -1281,7 +2127,7 @@ impl AnalyzerApp {
             self.flip_board();
             return;
         }
-        if backspace {
+        if undo {
             if !self.move_input.is_empty() {
                 self.move_input.pop();
             } else {
@@ -1295,17 +2141,20 @@ impl AnalyzerApp {
             }
             return;
         }
-        if left {
-            self.undo();
-        }
-        if right {
+        if redo {
             self.redo();
         }
-        if home {
+        if start {
             self.jump_start();
         }
         if end {
             self.jump_end();
+        }
+        if next_var {
+            self.step_variation(1);
+        }
+        if prev_var {
+            self.step_variation(-1);
         }
         if !typed.is_empty() {
             self.capture_typed(&typed);
@@ -1421,11 +2270,26 @@ impl AnalyzerApp {
                 if ui
                     .button("Settings")
                     .on_hover_text(
-                        "Threads, hash, MultiPV, Syzygy tablebases, engine options and themes",
+                        "Threads, hash, MultiPV, Syzygy tablebases, engine options, themes and shortcuts",
                     )
                     .clicked()
                 {
                     self.open_settings();
+                }
+                if ui
+                    .button("Updates & diagnostics")
+                    .on_hover_text("Check for updates, export diagnostics, import/export configuration")
+                    .clicked()
+                {
+                    self.show_updates = true;
+                    self.start_update_check();
+                }
+                if ui
+                    .button("Board editor")
+                    .on_hover_text("Place pieces and set castling/en passant to build a FEN")
+                    .clicked()
+                {
+                    self.open_editor();
                 }
                 ui.label(
                     RichText::new(format!(
@@ -1479,47 +2343,49 @@ impl AnalyzerApp {
         }
 
         // Coordinates around the board.
-        let coord_font = FontId::proportional((sq * 0.17).clamp(9.0, 12.0));
-        for i in 0..8u32 {
-            let file_char = if flipped {
-                (b'h' - i as u8) as char
-            } else {
-                (b'a' + i as u8) as char
-            };
-            let letter = file_char.to_string();
-            let x = origin.x + (i as f32 + 0.5) * sq;
-            painter.text(
-                pos2(x, rect.min.y + BOARD_MARGIN * 0.5),
-                Align2::CENTER_CENTER,
-                &letter,
-                coord_font.clone(),
-                DIM,
-            );
-            painter.text(
-                pos2(x, rect.max.y - BOARD_MARGIN * 0.5),
-                Align2::CENTER_CENTER,
-                &letter,
-                coord_font.clone(),
-                DIM,
-            );
+        if self.config.show_coordinates {
+            let coord_font = FontId::proportional((sq * 0.17).clamp(9.0, 12.0));
+            for i in 0..8u32 {
+                let file_char = if flipped {
+                    (b'h' - i as u8) as char
+                } else {
+                    (b'a' + i as u8) as char
+                };
+                let letter = file_char.to_string();
+                let x = origin.x + (i as f32 + 0.5) * sq;
+                painter.text(
+                    pos2(x, rect.min.y + BOARD_MARGIN * 0.5),
+                    Align2::CENTER_CENTER,
+                    &letter,
+                    coord_font.clone(),
+                    DIM,
+                );
+                painter.text(
+                    pos2(x, rect.max.y - BOARD_MARGIN * 0.5),
+                    Align2::CENTER_CENTER,
+                    &letter,
+                    coord_font.clone(),
+                    DIM,
+                );
 
-            let rank_number = if flipped { i + 1 } else { 8 - i };
-            let number = rank_number.to_string();
-            let y = origin.y + (i as f32 + 0.5) * sq;
-            painter.text(
-                pos2(rect.min.x + BOARD_MARGIN * 0.5, y),
-                Align2::CENTER_CENTER,
-                &number,
-                coord_font.clone(),
-                DIM,
-            );
-            painter.text(
-                pos2(rect.max.x - BOARD_MARGIN * 0.5, y),
-                Align2::CENTER_CENTER,
-                &number,
-                coord_font.clone(),
-                DIM,
-            );
+                let rank_number = if flipped { i + 1 } else { 8 - i };
+                let number = rank_number.to_string();
+                let y = origin.y + (i as f32 + 0.5) * sq;
+                painter.text(
+                    pos2(rect.min.x + BOARD_MARGIN * 0.5, y),
+                    Align2::CENTER_CENTER,
+                    &number,
+                    coord_font.clone(),
+                    DIM,
+                );
+                painter.text(
+                    pos2(rect.max.x - BOARD_MARGIN * 0.5, y),
+                    Align2::CENTER_CENTER,
+                    &number,
+                    coord_font.clone(),
+                    DIM,
+                );
+            }
         }
 
         // Last move highlight.
@@ -1602,12 +2468,197 @@ impl AnalyzerApp {
         ui.add_space(6.0);
         self.draw_graph_section(ui);
         ui.add_space(6.0);
+        self.draw_explorer_section(ui);
+        ui.add_space(6.0);
         self.draw_notes_section(ui);
+        ui.add_space(6.0);
+        self.draw_library_section(ui);
+    }
+
+    fn draw_library_section(&mut self, ui: &mut Ui) {
+        ui.separator();
+        ui.label(RichText::new("Saved positions").strong());
+        ui.horizontal(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut self.bookmark_label)
+                    .desired_width(150.0)
+                    .hint_text("Label (optional)"),
+            );
+            if ui
+                .button("Save position")
+                .on_hover_text("Bookmark the current position (FEN and label)")
+                .clicked()
+            {
+                self.add_current_bookmark();
+            }
+        });
+        let bookmarks = self.config.bookmarks.clone();
+        if bookmarks.is_empty() {
+            ui.label(
+                RichText::new("No bookmarked positions yet.")
+                    .color(DIM)
+                    .size(11.0),
+            );
+        } else {
+            let mut load: Option<String> = None;
+            for bookmark in &bookmarks {
+                let label = format!("★ {}", bookmark.label);
+                if ui
+                    .add(
+                        Label::new(RichText::new(label).size(12.0))
+                            .sense(Sense::click())
+                            .truncate(),
+                    )
+                    .on_hover_text(&bookmark.fen)
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    load = Some(bookmark.fen.clone());
+                }
+            }
+            if let Some(fen) = load {
+                self.load_bookmark(&fen);
+            }
+        }
+        let recents = self.config.recent_pgns.clone();
+        if !recents.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Recent PGN files").strong());
+            let mut open: Option<String> = None;
+            for recent in &recents {
+                let label = if recent.label.trim().is_empty() {
+                    recent.path.clone()
+                } else {
+                    format!("{} — {}", truncate_chars(&recent.label, 34), recent.path)
+                };
+                if ui
+                    .add(
+                        Label::new(RichText::new(truncate_chars(&label, 60)).size(11.5))
+                            .sense(Sense::click()),
+                    )
+                    .on_hover_text(&recent.path)
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    open = Some(recent.path.clone());
+                }
+            }
+            if let Some(path) = open {
+                self.open_recent_pgn(&path);
+            }
+        }
+    }
+
+    fn draw_explorer_section(&mut self, ui: &mut Ui) {
+        ui.separator();
+        let mut refresh = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Opening explorer").strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !self.config.explorer_enabled {
+                    ui.label(RichText::new("disabled in Settings").color(DIM).size(11.0));
+                } else {
+                    if ui
+                        .small_button("Refresh")
+                        .on_hover_text("Query the Lichess opening explorer for this position")
+                        .clicked()
+                    {
+                        refresh = true;
+                    }
+                    if self.explorer_rx.is_some() {
+                        ui.spinner();
+                    } else if let Some(result) = &self.explorer_result {
+                        let tag = if result.from_cache { "cached" } else { "live" };
+                        ui.label(RichText::new(tag).color(DIM).size(11.0));
+                    }
+                }
+            });
+        });
+        if refresh {
+            self.request_explorer(true);
+        }
+        if !self.config.explorer_enabled {
+            return;
+        }
+        if let Some(error) = &self.explorer_error {
+            let text = if self.explorer_offline {
+                format!("Offline - explorer unavailable ({})", error.message)
+            } else {
+                format!("Explorer error: {}", error.message)
+            };
+            ui.label(RichText::new(text).color(DIM).size(11.5));
+        }
+        if let Some(result) = self.explorer_result.clone() {
+            let data = &result.data;
+            let total = data.total();
+            if let Some(opening) = &data.opening {
+                ui.label(
+                    RichText::new(format!("{} {}", opening.eco, opening.name))
+                        .color(ACCENT)
+                        .size(12.0),
+                );
+            }
+            if total == 0 {
+                ui.label(
+                    RichText::new("No games in the Lichess database from this position.")
+                        .color(DIM)
+                        .size(11.5),
+                );
+                return;
+            }
+            let (w, d, b) = data.shares();
+            ui.label(
+                RichText::new(format!(
+                    "{total} games · White {w:.0}% · Draw {d:.0}% · Black {b:.0}%"
+                ))
+                .color(DIM)
+                .size(11.0),
+            );
+            let mut chosen: Option<String> = None;
+            ScrollArea::vertical()
+                .id_salt("explorer_moves_scroll")
+                .max_height(130.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for mv in data.sorted_moves().into_iter().take(12) {
+                        let (mw, md, mb) = mv.fractions();
+                        let games = mv.total();
+                        let text = format!(
+                            "{:<6} {:>7}  {:.0}%/{:.0}%/{:.0}%",
+                            mv.san,
+                            games,
+                            mw * 100.0,
+                            md * 100.0,
+                            mb * 100.0
+                        );
+                        if ui
+                            .add(
+                                Label::new(RichText::new(text).monospace().size(11.5))
+                                    .sense(Sense::click()),
+                            )
+                            .on_hover_text("Click to play this move on the board")
+                            .clicked()
+                        {
+                            chosen = Some(mv.uci.clone());
+                        }
+                    }
+                });
+            if let Some(uci) = chosen {
+                self.play_explorer_move(&uci);
+            }
+        } else if self.explorer_rx.is_none() && self.explorer_error.is_none() {
+            ui.label(
+                RichText::new("Querying the Lichess opening explorer...")
+                    .color(DIM)
+                    .size(11.5),
+            );
+        }
     }
 
     fn draw_eval_section(&mut self, ui: &mut Ui, panel_height: f32) {
         let white_to_move = self.state.white_to_move();
         let game_over = self.state.is_game_over();
+        let mut stop_clicked = false;
         let top_score = self
             .lines
             .first()
@@ -1625,8 +2676,42 @@ impl AnalyzerApp {
             ui.label(RichText::new("Evaluation").strong().size(16.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(RichText::new(eval_text).color(ACCENT).strong().size(16.0));
+                if self.thinking && !self.stopping {
+                    if ui
+                        .button("Stop")
+                        .on_hover_text("Stop the current engine search")
+                        .clicked()
+                    {
+                        stop_clicked = true;
+                    }
+                } else if self.stopping {
+                    ui.spinner();
+                }
+                if self.analysis_from_cache && self.thinking {
+                    let complete = self
+                        .analysis_cache
+                        .get(&self.state.fen())
+                        .is_some_and(|cached| cached.complete);
+                    let text = if complete {
+                        "cached · refreshing"
+                    } else {
+                        "partial · refreshing"
+                    };
+                    ui.label(RichText::new(text).color(HILIGHT).size(11.0));
+                }
             });
         });
+        if stop_clicked {
+            self.stop_analysis();
+        }
+        let opening = openings::lookup_uci(&self.state.current_line_uci());
+        if let Some(opening) = opening {
+            ui.label(
+                RichText::new(format!("Opening: {}", opening.label()))
+                    .color(DIM)
+                    .size(11.5),
+            );
+        }
         ui.add_space(6.0);
 
         let body_height = (panel_height * 0.27).clamp(150.0, 195.0);
@@ -1706,6 +2791,14 @@ impl AnalyzerApp {
                     .color(DIM)
                     .size(11.5),
                 );
+                if let Some(hits) = self.tb_hits.filter(|hits| *hits > 0) {
+                    ui.label(
+                        RichText::new(format!("Syzygy tablebase hit · {hits} probes"))
+                            .color(Color32::from_rgb(0xff, 0xb3, 0x47))
+                            .strong()
+                            .size(12.0),
+                    );
+                }
                 ui.label(
                     RichText::new(
                         "click a piece, then a square, to explore · click a line to play its first move",
@@ -1735,7 +2828,8 @@ impl AnalyzerApp {
     fn draw_moves_section(&mut self, ui: &mut Ui) {
         ui.separator();
         let total = self.state.total_plies();
-        let current = self.state.ply();
+        let current_node = self.state.cursor_node();
+        let on_mainline = self.state.mainline_index_of(current_node);
         let can_back = self.state.can_undo();
         let can_fwd = self.state.can_redo();
         let mut go_start = false;
@@ -1790,6 +2884,109 @@ impl AnalyzerApp {
             self.jump_end();
         }
 
+        // Variation navigation and branch management.
+        let siblings: Vec<(usize, String)> = self
+            .state
+            .siblings_of_current()
+            .iter()
+            .filter_map(|&node| self.state.san_at(node).map(|san| (node, san.to_owned())))
+            .collect();
+        if siblings.len() > 1 {
+            let current_index = siblings
+                .iter()
+                .position(|(node, _)| *node == current_node)
+                .unwrap_or(0);
+            let mut step: Option<i32> = None;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Variation {}/{}: {}",
+                        current_index + 1,
+                        siblings.len(),
+                        siblings[current_index].1
+                    ))
+                    .color(HILIGHT)
+                    .size(12.0),
+                );
+                if ui
+                    .small_button("<")
+                    .on_hover_text("Previous variation (Up)")
+                    .clicked()
+                {
+                    step = Some(-1);
+                }
+                if ui
+                    .small_button(">")
+                    .on_hover_text("Next variation (Down)")
+                    .clicked()
+                {
+                    step = Some(1);
+                }
+            });
+            if let Some(delta) = step {
+                self.step_variation(delta);
+            }
+        }
+        let mut target_node: Option<usize> = None;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .small_button("Copy line PGN")
+                .on_hover_text("Copy the current line (including any variation) as PGN")
+                .clicked()
+            {
+                self.copy_current_line_pgn();
+            }
+            ui.add_enabled_ui(current_node != 0 && on_mainline.is_none(), |ui| {
+                if ui
+                    .small_button("Promote to mainline")
+                    .on_hover_text("Make the current variation the mainline")
+                    .clicked()
+                {
+                    self.promote_current();
+                }
+            });
+            ui.add_enabled_ui(current_node != 0, |ui| {
+                if ui
+                    .small_button("Delete branch")
+                    .on_hover_text("Delete the current move and everything after it")
+                    .clicked()
+                {
+                    self.delete_current_branch();
+                }
+            });
+        });
+
+        // Continuations from the shown position: branch or switch lines.
+        let continuations: Vec<(usize, String)> = self
+            .state
+            .children_of(current_node)
+            .iter()
+            .filter_map(|&node| self.state.san_at(node).map(|san| (node, san.to_owned())))
+            .collect();
+        if !continuations.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Continuations:").color(DIM).size(11.5));
+                for (node, san) in &continuations {
+                    let label = format!(
+                        "{san}{}",
+                        if *node == continuations[0].0 {
+                            " (main)"
+                        } else {
+                            " (var)"
+                        }
+                    );
+                    if ui.small_button(label).clicked() {
+                        target_node = Some(*node);
+                    }
+                }
+            });
+        }
+        if let Some(node) = target_node {
+            if self.state.show_node_index(node) {
+                self.sync_after_navigation();
+            }
+        }
+
         if self.pgn_games.len() > 1 {
             let mut choice = self.pgn_index;
             let labels: Vec<String> = self
@@ -1820,6 +3017,11 @@ impl AnalyzerApp {
             }
         }
 
+        let sans = self.mainline_sans();
+        let report = self
+            .graph
+            .as_ref()
+            .map(|graph| GameReport::build(&sans, graph));
         let moves: Vec<String> = self
             .state
             .move_list()
@@ -1829,6 +3031,7 @@ impl AnalyzerApp {
         let start_white = self.state.start_white_to_move();
         let start_fullmove = self.state.start_fullmove();
         let mut clicked: Option<usize> = None;
+        let current_mainline_ply = on_mainline;
         ScrollArea::vertical()
             .id_salt("moves_scroll")
             .max_height(110.0)
@@ -1852,10 +3055,33 @@ impl AnalyzerApp {
                         } else if i == 0 {
                             ui.label(RichText::new(format!("{number}...")).color(DIM).monospace());
                         }
-                        if ui
-                            .selectable_label(current == ply, RichText::new(san).monospace())
-                            .clicked()
-                        {
+                        let assessment = report.as_ref().and_then(|report| report.moves.get(i));
+                        let quality = assessment.and_then(|mv| mv.quality);
+                        let text = match quality {
+                            Some(q) => format!("{san}{}", q.symbol()),
+                            None => san.clone(),
+                        };
+                        let mut rich = RichText::new(text).monospace();
+                        if let Some(q) = quality {
+                            rich = rich.color(match q {
+                                MoveQuality::Blunder => BAD,
+                                MoveQuality::Mistake => Color32::from_rgb(0xff, 0xa5, 0x4a),
+                                MoveQuality::Inaccuracy => Color32::from_rgb(0xf5, 0xe0, 0x6b),
+                            });
+                        }
+                        let mut response =
+                            ui.selectable_label(current_mainline_ply == Some(ply), rich);
+                        if let Some(assessment) = assessment {
+                            if let Some(best) = assessment.better_move() {
+                                response = response.on_hover_text(format!(
+                                    "{} · best was {best}",
+                                    quality.map(|q| q.label()).unwrap_or("Good move")
+                                ));
+                            } else if let Some(q) = quality {
+                                response = response.on_hover_text(q.label());
+                            }
+                        }
+                        if response.clicked() {
                             clicked = Some(ply);
                         }
                         if white {
@@ -1871,6 +3097,57 @@ impl AnalyzerApp {
             self.navigate_to(ply);
         }
 
+        // Comment and NAG editor for the current move.
+        self.sync_comment();
+        if current_node != 0 {
+            let mut toggle: Option<&'static str> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Move annotation").color(DIM).size(11.5));
+                for nag in ["!", "?", "!!", "??", "!?", "?!"] {
+                    let active = self
+                        .state
+                        .nags_at(current_node)
+                        .iter()
+                        .any(|existing| existing == nag);
+                    if ui.selectable_label(active, nag).clicked() {
+                        toggle = Some(nag);
+                    }
+                }
+                let glyphs: String = self
+                    .state
+                    .nags_at(current_node)
+                    .iter()
+                    .map(|nag| nag_glyph(nag))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !glyphs.is_empty() {
+                    ui.label(RichText::new(glyphs).color(ACCENT));
+                }
+            });
+            if let Some(nag) = toggle {
+                self.toggle_nag(nag);
+            }
+            let response = ui.add(
+                TextEdit::multiline(&mut self.comment_text)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Comment for this move (saved in the PGN)..."),
+            );
+            if response.changed() {
+                let text = self.comment_text.clone();
+                self.state.set_comment_at(current_node, text);
+            }
+            if response.lost_focus() {
+                self.save_config();
+            }
+        } else if !self.state.comment_at(0).is_empty() {
+            ui.label(
+                RichText::new(format!("Start comment: {}", self.state.comment_at(0)))
+                    .color(DIM)
+                    .size(11.5),
+            );
+        }
+
         if !self.pgn_headers.is_empty() {
             let summary = pgn_header_summary(&self.pgn_headers);
             if !summary.is_empty() {
@@ -1882,17 +3159,26 @@ impl AnalyzerApp {
     fn draw_graph_section(&mut self, ui: &mut Ui) {
         ui.separator();
         let mut start_eval = false;
+        let mut cancel_eval = false;
+        let depth = self.config.graph_depth;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Evaluation graph").strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.graph_rx.is_some() {
-                    ui.spinner();
+                    if ui
+                        .small_button("Cancel")
+                        .on_hover_text("Stop evaluating the remaining moves")
+                        .clicked()
+                    {
+                        cancel_eval = true;
+                    }
                     let (done, total) = self.graph_progress;
                     ui.label(
                         RichText::new(format!("{done}/{total}"))
                             .color(DIM)
                             .size(11.5),
                     );
+                    ui.spinner();
                 } else {
                     let enabled =
                         self.engine.is_some() && self.engine_ready && self.state.total_plies() > 0;
@@ -1903,7 +3189,9 @@ impl AnalyzerApp {
                     };
                     if ui
                         .add_enabled(enabled, egui::Button::new(label))
-                        .on_hover_text("Evaluate every move with the selected engine (depth 12)")
+                        .on_hover_text(format!(
+                            "Evaluate every move with the selected engine (depth {depth}, adjustable in Settings)"
+                        ))
                         .clicked()
                     {
                         start_eval = true;
@@ -1911,10 +3199,23 @@ impl AnalyzerApp {
                 }
             });
         });
+        if cancel_eval {
+            self.cancel_graph_eval();
+        }
         if start_eval {
             self.start_graph_eval();
         }
         if self.graph.is_some() {
+            if let Some(graph) = self.graph.as_ref() {
+                let status = if graph.complete {
+                    format!("depth {} · complete", graph.depth)
+                } else if self.graph_rx.is_some() {
+                    format!("depth {} · evaluating (partial results shown)", graph.depth)
+                } else {
+                    format!("depth {} · cached", graph.depth)
+                };
+                ui.label(RichText::new(status).color(DIM).size(11.0));
+            }
             self.draw_graph(ui);
         } else if self.graph_rx.is_some() {
             ui.label(
@@ -1927,6 +3228,123 @@ impl AnalyzerApp {
                 RichText::new("Evaluate the whole game to plot its evaluation.")
                     .color(DIM)
                     .size(11.5),
+            );
+        }
+        self.draw_report_section(ui);
+    }
+
+    fn draw_report_section(&mut self, ui: &mut Ui) {
+        let report = match self.graph.as_ref() {
+            Some(graph) => {
+                let sans = self.mainline_sans();
+                GameReport::build(&sans, graph)
+            }
+            None => return,
+        };
+        if report.moves.iter().all(|mv| mv.quality.is_none()) && report.white.count == 0 {
+            return;
+        }
+        let start_fen = self.state.start_fen();
+        let flagged: Vec<(String, MoveQuality, Option<String>, usize)> = report
+            .mistakes()
+            .into_iter()
+            .map(|mistake| {
+                let quality = mistake.quality.unwrap_or(MoveQuality::Inaccuracy);
+                (
+                    report::move_label(&start_fen, mistake.index, &mistake.san, Some(quality)),
+                    quality,
+                    mistake.better_move().map(str::to_owned),
+                    mistake.index + 1,
+                )
+            })
+            .collect();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Move report").strong());
+            if ui
+                .small_button("Jump to biggest swing")
+                .on_hover_text("Jump to the costliest mistake found in the game")
+                .clicked()
+            {
+                self.jump_to_biggest_swing();
+            }
+        });
+        if report.flagged_count() == 0 {
+            ui.label(
+                RichText::new("No inaccuracies, mistakes or blunders detected.")
+                    .color(DIM)
+                    .size(11.5),
+            );
+        }
+        let mut jump: Option<usize> = None;
+        ScrollArea::vertical()
+            .id_salt("report_mistakes_scroll")
+            .max_height(110.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (label, quality, best, ply) in &flagged {
+                    let color = match quality {
+                        MoveQuality::Blunder => BAD,
+                        MoveQuality::Mistake => Color32::from_rgb(0xff, 0xa5, 0x4a),
+                        MoveQuality::Inaccuracy => Color32::from_rgb(0xf5, 0xe0, 0x6b),
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add(
+                                Label::new(
+                                    RichText::new(format!("{label}  {}", quality.label()))
+                                        .color(color)
+                                        .monospace()
+                                        .size(11.5),
+                                )
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_text("Click to jump to this move")
+                            .clicked()
+                        {
+                            jump = Some(*ply);
+                        }
+                        if let Some(best) = best {
+                            ui.label(
+                                RichText::new(format!("best was {best}"))
+                                    .color(DIM)
+                                    .size(11.0),
+                            );
+                        }
+                    });
+                }
+            });
+        if let Some(ply) = jump {
+            self.navigate_to(ply);
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.report_show_accuracy, "Accuracy / ACPL");
+            if ui
+                .small_button("Export Markdown")
+                .on_hover_text("Save a Markdown report with graph, key moments, notes and mistakes")
+                .clicked()
+            {
+                self.export_report(false);
+            }
+            if ui
+                .small_button("Export HTML")
+                .on_hover_text("Save a self-contained HTML report with an inline SVG graph")
+                .clicked()
+            {
+                self.export_report(true);
+            }
+        });
+        if self.report_show_accuracy {
+            ui.label(
+                RichText::new(format!(
+                    "White: {:.1} ACPL · {:.1}% accuracy   Black: {:.1} ACPL · {:.1}% accuracy",
+                    report.white.acpl,
+                    report.white.accuracy,
+                    report.black.acpl,
+                    report.black.accuracy
+                ))
+                .color(DIM)
+                .size(11.0),
             );
         }
     }
@@ -1983,7 +3401,11 @@ impl AnalyzerApp {
                     None => previous = None,
                 }
             }
-            let current = self.state.ply().min(total);
+            let current = self
+                .state
+                .mainline_index_of(self.state.cursor_node())
+                .unwrap_or(0)
+                .min(total);
             let cursor_x = if total == 0 {
                 inner.center().x
             } else {
@@ -2041,6 +3463,402 @@ impl AnalyzerApp {
         }
     }
 
+    // -- drawing: board editor and update windows ------------------------
+
+    fn draw_editor_window(&mut self, ctx: &Context) {
+        if !self.show_editor {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Board editor")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(470.0)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Pick a piece, then click a square to place it. Right-click a square to remove a piece.",
+                    )
+                    .color(DIM)
+                    .size(11.5),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for color in [Color::White, Color::Black] {
+                        for role in [
+                            Role::King,
+                            Role::Queen,
+                            Role::Rook,
+                            Role::Bishop,
+                            Role::Knight,
+                            Role::Pawn,
+                        ] {
+                            let piece = Piece { color, role };
+                            let selected = self.editor_tool == Some(piece);
+                            if ui
+                                .selectable_label(
+                                    selected,
+                                    RichText::new(piece_glyph(piece)).size(20.0),
+                                )
+                                .clicked()
+                            {
+                                self.editor_tool = if selected { None } else { Some(piece) };
+                            }
+                        }
+                        ui.separator();
+                    }
+                    let remove_selected = self.editor_tool.is_none();
+                    if ui.selectable_label(remove_selected, "Remove").clicked() {
+                        self.editor_tool = None;
+                    }
+                });
+                ui.add_space(4.0);
+
+                let sq = 48.0f32;
+                let board_px = sq * 8.0;
+                let (rect, response) =
+                    ui.allocate_exact_size(Vec2::splat(board_px), Sense::click_and_drag());
+                let flipped = self.state.flipped;
+                let mut clicked_square: Option<(Square, bool)> = None;
+                if response.clicked() || response.secondary_clicked() {
+                    if let Some(pointer) = response.interact_pointer_pos() {
+                        if let Some(square) = square_at(pointer, rect.min, sq, flipped) {
+                            clicked_square =
+                                Some((square, response.secondary_clicked()));
+                        }
+                    }
+                }
+                if let Some((square, remove)) = clicked_square {
+                    let piece = if remove { None } else { self.editor_tool };
+                    self.editor.place(square, piece);
+                }
+
+                let palette = board_palette(&self.config.board_theme);
+                let pieces_palette = piece_palette(&self.config.piece_theme);
+                let painter = ui.painter_at(rect);
+                let piece_font =
+                    FontId::new(sq * 0.74, FontFamily::Name(PIECE_FONT_FAMILY.into()));
+                for row in 0..8u32 {
+                    for col in 0..8u32 {
+                        let min = rect.min + Vec2::new(col as f32 * sq, row as f32 * sq);
+                        let square_rect = Rect::from_min_size(min, Vec2::splat(sq));
+                        let dark = (row + col) % 2 == 1;
+                        painter.rect_filled(
+                            square_rect,
+                            0.0,
+                            if dark { palette.dark } else { palette.light },
+                        );
+                        let (file, rank) = if flipped {
+                            (7 - col, row)
+                        } else {
+                            (col, 7 - row)
+                        };
+                        let square =
+                            Square::from_coords(File::new(file), Rank::new(rank));
+                        if let Some(piece) = self.editor.piece_at(square) {
+                            let center = square_rect.center();
+                            let (fill, edge) = if piece.color == Color::White {
+                                (pieces_palette.white_fill, pieces_palette.white_edge)
+                            } else {
+                                (pieces_palette.black_fill, pieces_palette.black_edge)
+                            };
+                            let glyph = piece_glyph(piece);
+                            painter.text(
+                                center + Vec2::new(1.0, 2.0),
+                                Align2::CENTER_CENTER,
+                                glyph,
+                                piece_font.clone(),
+                                edge,
+                            );
+                            painter.text(
+                                center,
+                                Align2::CENTER_CENTER,
+                                glyph,
+                                piece_font.clone(),
+                                fill,
+                            );
+                        }
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Side to move");
+                    let mut white = self.editor.turn == Color::White;
+                    if ui.radio_value(&mut white, true, "White").clicked() {
+                        self.editor.turn = Color::White;
+                    }
+                    if ui.radio_value(&mut white, false, "Black").clicked() {
+                        self.editor.turn = Color::Black;
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Castling");
+                    for (white, kingside, label) in [
+                        (true, true, "White O-O"),
+                        (true, false, "White O-O-O"),
+                        (false, true, "Black O-O"),
+                        (false, false, "Black O-O-O"),
+                    ] {
+                        let mut enabled = self.editor.castling_enabled(white, kingside);
+                        if ui.checkbox(&mut enabled, label).changed() {
+                            self.editor.set_castling(white, kingside, enabled);
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("En passant");
+                    if ui
+                        .add(
+                            TextEdit::singleline(&mut self.editor_ep_text)
+                                .desired_width(60.0)
+                                .hint_text("e3"),
+                        )
+                        .changed()
+                    {
+                        self.editor_apply_ep_from_text();
+                    }
+                    ui.label("Halfmove");
+                    ui.add(egui::DragValue::new(&mut self.editor.halfmoves).range(0..=200));
+                    ui.label("Fullmove");
+                    ui.add(egui::DragValue::new(&mut self.editor.fullmoves).range(1..=500));
+                });
+                ui.add_space(4.0);
+                let preview = self.editor.to_fen();
+                ui.label(RichText::new("FEN preview").color(DIM).size(11.0));
+                ui.add(Label::new(RichText::new(&preview).monospace().size(11.5)).truncate());
+                if let Some(error) = &self.editor_error {
+                    ui.label(RichText::new(error).color(BAD).size(11.5));
+                }
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(RichText::new("Apply to board").strong()).clicked() {
+                        self.apply_editor();
+                    }
+                    if ui.button("Copy FEN").clicked() {
+                        match arboard::Clipboard::new()
+                            .and_then(|mut clipboard| clipboard.set_text(preview.clone()))
+                        {
+                            Ok(()) => {
+                                self.status = "Editor FEN copied to clipboard.".to_owned();
+                                self.status_is_error = false;
+                            }
+                            Err(error) => {
+                                self.status = format!("Could not copy FEN: {error}");
+                                self.status_is_error = true;
+                            }
+                        }
+                    }
+                    if ui.button("Load current").clicked() {
+                        self.open_editor();
+                    }
+                    if ui.button("Start position").clicked() {
+                        self.editor.reset();
+                        self.editor_ep_text.clear();
+                        self.editor_error = None;
+                    }
+                    if ui.button("Clear").clicked() {
+                        self.editor.clear();
+                        self.editor_ep_text.clear();
+                        self.editor_error = None;
+                    }
+                });
+            });
+        if !open {
+            self.show_editor = false;
+        }
+    }
+
+    fn draw_updates_window(&mut self, ctx: &Context) {
+        if !self.show_updates {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Updates & diagnostics")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .vscroll(true)
+            .default_width(500.0)
+            .default_height(480.0)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Application update").strong());
+                ui.label(
+                    RichText::new(format!(
+                        "Installed version: {VERSION}{}",
+                        if crate::paths::is_portable() {
+                            " · portable mode"
+                        } else {
+                            ""
+                        }
+                    ))
+                    .color(DIM)
+                    .size(11.5),
+                );
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(self.update_rx.is_none(), |ui| {
+                        if ui.button("Check for updates").clicked() {
+                            self.start_update_check();
+                        }
+                    });
+                    if self.update_rx.is_some() {
+                        ui.spinner();
+                        ui.label(RichText::new("Checking GitHub releases...").color(DIM));
+                    }
+                    if ui.button("Open releases page").clicked() {
+                        let _ = webbrowser::open(crate::update::UPDATE_RELEASES_PAGE);
+                    }
+                });
+                if let Some(error) = &self.update_error {
+                    ui.label(RichText::new(error).color(BAD).size(12.0));
+                }
+                let mut download_asset: Option<crate::bootstrap::ReleaseAsset> = None;
+                if let Some(Ok(check)) = &self.update_check {
+                    ui.add_space(4.0);
+                    if check.newer {
+                        ui.label(
+                            RichText::new(format!(
+                                "Update available: {} → {}",
+                                check.current, check.latest
+                            ))
+                            .color(ACCENT)
+                            .strong(),
+                        );
+                        if !check.release.notes.trim().is_empty() {
+                            egui::ScrollArea::vertical()
+                                .id_salt("update_notes_scroll")
+                                .max_height(150.0)
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(check.release.notes.trim())
+                                            .size(11.5)
+                                            .color(DIM),
+                                    );
+                                });
+                        }
+                        match check.verifiable_asset() {
+                            Some(asset) => {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Asset: {} (SHA-256 verified before reporting success)",
+                                        asset.name,
+                                    ))
+                                    .size(11.5),
+                                );
+                                ui.add_enabled_ui(self.update_download_rx.is_none(), |ui| {
+                                    if ui
+                                        .button("Download and verify")
+                                        .on_hover_text("Download the release asset and verify its published SHA-256 digest")
+                                        .clicked()
+                                    {
+                                        download_asset = Some(asset.clone());
+                                    }
+                                });
+                            }
+                            None => {
+                                let text = if check.asset.is_some() {
+                                    "This release asset does not publish a SHA-256 digest, so automatic download is disabled."
+                                } else {
+                                    "No matching release asset is available for this platform."
+                                };
+                                ui.label(RichText::new(text).color(DIM).size(11.5));
+                            }
+                        }
+                        if self.update_download_rx.is_some() {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                let progress = match self.update_download_progress {
+                                    Some((downloaded, Some(total))) if total > 0 => format!(
+                                        "{} / {} MB",
+                                        format_mb(downloaded),
+                                        format_mb(total)
+                                    ),
+                                    Some((downloaded, _)) => {
+                                        format!("{} MB", format_mb(downloaded))
+                                    }
+                                    None => self.update_download_stage.clone(),
+                                };
+                                ui.label(RichText::new(progress).color(DIM).size(12.0));
+                            });
+                        }
+                        if let Some(path) = &self.update_downloaded {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Verified download saved to {}",
+                                    path.display()
+                                ))
+                                .color(ACCENT)
+                                .size(12.0),
+                            );
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("You are running the latest version.")
+                                .color(ACCENT)
+                                .strong(),
+                        );
+                    }
+                }
+                if let Some(asset) = download_asset {
+                    self.start_update_download(asset);
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.label(RichText::new("Diagnostics and configuration").strong());
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("Export diagnostics")
+                        .on_hover_text("Save version, paths, engine state and the rotating log")
+                        .clicked()
+                    {
+                        self.export_diagnostics();
+                    }
+                    if ui
+                        .button("Export configuration")
+                        .on_hover_text("Save the current configuration as JSON")
+                        .clicked()
+                    {
+                        self.export_config();
+                    }
+                    if ui
+                        .button("Import configuration")
+                        .on_hover_text("Load configuration from a previously exported JSON file")
+                        .clicked()
+                    {
+                        self.import_config();
+                    }
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "Config: {}",
+                        crate::paths::config_path()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "unavailable".to_owned())
+                    ))
+                    .color(DIM)
+                    .size(11.0),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Log: {}",
+                        diagnostics::log_file_path()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "unavailable".to_owned())
+                    ))
+                    .color(DIM)
+                    .size(11.0),
+                );
+            });
+        if !open {
+            self.show_updates = false;
+        }
+    }
+
     // -- drawing: settings window ----------------------------------------
 
     fn draw_settings_window(&mut self, ctx: &Context) {
@@ -2056,8 +3874,10 @@ impl AnalyzerApp {
         egui::Window::new("Settings")
             .open(&mut open)
             .collapsible(false)
-            .resizable(false)
-            .default_width(470.0)
+            .resizable(true)
+            .vscroll(true)
+            .default_width(490.0)
+            .default_height(640.0)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 let draft = &mut self.settings;
@@ -2124,6 +3944,80 @@ impl AnalyzerApp {
                                 }
                             });
                         ui.end_row();
+
+                        ui.label("Think limit");
+                        ui.horizontal(|ui| {
+                            let mut choice = draft.limit_choice.clone();
+                            ComboBox::from_id_salt("settings_limit_choice")
+                                .selected_text(choice.clone())
+                                .width(120.0)
+                                .show_ui(ui, |ui| {
+                                    for option in LIMIT_CHOICES {
+                                        ui.selectable_value(&mut choice, option.to_owned(), option);
+                                    }
+                                    ui.selectable_value(
+                                        &mut choice,
+                                        "Infinite".to_owned(),
+                                        "Infinite",
+                                    );
+                                });
+                            if choice != draft.limit_choice {
+                                draft.limit_choice = choice;
+                            }
+                            ui.add(
+                                TextEdit::singleline(&mut draft.limit_choice)
+                                    .desired_width(110.0)
+                                    .hint_text("e.g. 4.5 s / Depth 24"),
+                            );
+                        });
+                        ui.end_row();
+
+                        ui.label("Graph depth");
+                        ui.add(
+                            egui::DragValue::new(&mut draft.graph_depth)
+                                .range(crate::config::MIN_GRAPH_DEPTH..=crate::config::MAX_GRAPH_DEPTH)
+                                .speed(1),
+                        );
+                        ui.end_row();
+
+                        ui.label("UI scale (%)");
+                        ui.add(egui::Slider::new(&mut draft.ui_scale_percent, 70..=160).step_by(5.0));
+                        ui.end_row();
+                    });
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("Interface and study").strong());
+                ui.add_space(2.0);
+                ui.checkbox(&mut draft.high_contrast, "High contrast");
+                ui.checkbox(&mut draft.show_coordinates, "Show board coordinates");
+                ui.checkbox(&mut draft.resume_last_session, "Resume last session on startup");
+                ui.checkbox(&mut draft.explorer_enabled, "Enable Lichess opening explorer (online)");
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("Shortcuts").strong());
+                ui.label(
+                    RichText::new("Key names such as F, Backspace, Left, Home, Down or Ctrl+Z; separate alternatives with commas.")
+                        .color(DIM)
+                        .size(11.0),
+                );
+                egui::Grid::new("settings_shortcuts_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 4.0])
+                    .show(ui, |ui| {
+                        let rows: [(&str, &mut String); 7] = [
+                            ("Flip board", &mut draft.shortcuts.flip),
+                            ("Undo / back", &mut draft.shortcuts.undo),
+                            ("Redo / forward", &mut draft.shortcuts.redo),
+                            ("Go to start", &mut draft.shortcuts.start),
+                            ("Go to end", &mut draft.shortcuts.end),
+                            ("Next variation", &mut draft.shortcuts.next_variation),
+                            ("Previous variation", &mut draft.shortcuts.prev_variation),
+                        ];
+                        for (label, value) in rows {
+                            ui.label(label);
+                            ui.add(TextEdit::singleline(value).desired_width(200.0));
+                            ui.end_row();
+                        }
                     });
 
                 ui.add_space(8.0);
@@ -2302,7 +4196,11 @@ impl AnalyzerApp {
                         .selected_text(choice.clone())
                         .width(96.0)
                         .show_ui(ui, |ui| {
-                            for option in LIMIT_CHOICES {
+                            for option in LIMIT_CHOICES
+                                .iter()
+                                .copied()
+                                .chain(std::iter::once("Infinite"))
+                            {
                                 ui.selectable_value(&mut choice, option.to_owned(), option);
                             }
                         });
@@ -2475,17 +4373,100 @@ impl eframe::App for AnalyzerApp {
         self.poll_bootstrap();
         self.poll_engine();
         self.poll_graph();
+        self.poll_explorer();
+        self.poll_updates();
         self.handle_shortcuts(&ctx);
         self.draw_ui(ui);
         self.draw_settings_window(&ctx);
+        self.draw_editor_window(&ctx);
+        self.draw_updates_window(&ctx);
         // The engine runs on background threads, so poll for new analysis.
         ctx.request_repaint_after(Duration::from_millis(50));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_config();
+        diagnostics::info("exited normally");
     }
 }
 
 // --------------------------------------------------------------------------
 // Helpers
 // --------------------------------------------------------------------------
+
+fn binding_pressed(input: &egui::InputState, binding: &str) -> bool {
+    binding
+        .split(',')
+        .any(|part| token_pressed(input, part.trim()))
+}
+
+fn token_pressed(input: &egui::InputState, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = token
+        .split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    let Some(key_name) = parts.last() else {
+        return false;
+    };
+    let Some(key) = key_from_name(key_name) else {
+        return false;
+    };
+    let mut ctrl = false;
+    let mut shift = false;
+    let mut alt = false;
+    for modifier in &parts[..parts.len() - 1] {
+        match modifier.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" | "cmd" | "command" => ctrl = true,
+            "shift" => shift = true,
+            "alt" | "option" => alt = true,
+            _ => {}
+        }
+    }
+    if ctrl && !input.modifiers.command {
+        return false;
+    }
+    if shift && !input.modifiers.shift {
+        return false;
+    }
+    if alt && !input.modifiers.alt {
+        return false;
+    }
+    input.key_pressed(key)
+}
+
+fn key_from_name(name: &str) -> Option<Key> {
+    let lower = name.trim().to_ascii_lowercase();
+    let key = match lower.as_str() {
+        "backspace" => Key::Backspace,
+        "enter" | "return" => Key::Enter,
+        "escape" | "esc" => Key::Escape,
+        "space" => Key::Space,
+        "tab" => Key::Tab,
+        "left" | "arrowleft" => Key::ArrowLeft,
+        "right" | "arrowright" => Key::ArrowRight,
+        "up" | "arrowup" => Key::ArrowUp,
+        "down" | "arrowdown" => Key::ArrowDown,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "pageup" => Key::PageUp,
+        "pagedown" => Key::PageDown,
+        "delete" | "del" => Key::Delete,
+        _ if lower.len() == 1 => {
+            let ch = lower.chars().next()?.to_ascii_uppercase();
+            match ch {
+                'A'..='Z' => Key::from_name(&ch.to_string())?,
+                '0'..='9' => Key::from_name(&ch.to_string())?,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(key)
+}
 
 fn same_file(a: &Path, b: &Path) -> bool {
     if a == b {

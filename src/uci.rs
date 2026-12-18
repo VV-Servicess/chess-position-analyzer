@@ -11,6 +11,8 @@ pub struct InfoUpdate {
     pub nodes: Option<u64>,
     pub nps: Option<u64>,
     pub time_ms: Option<u64>,
+    /// Tablebase probes reported by the engine (`tbhits`).
+    pub tbhits: Option<u64>,
     /// Moves in UCI notation (`e2e4`, `e7e8q`, ...).
     pub pv: Vec<String>,
 }
@@ -35,6 +37,7 @@ pub fn parse_info_line(line: &str) -> Option<InfoUpdate> {
             "nodes" => info.nodes = tokens.next().and_then(|v| v.parse().ok()),
             "nps" => info.nps = tokens.next().and_then(|v| v.parse().ok()),
             "time" => info.time_ms = tokens.next().and_then(|v| v.parse().ok()),
+            "tbhits" => info.tbhits = tokens.next().and_then(|v| v.parse().ok()),
             "multipv" => {
                 info.multipv = tokens
                     .next()
@@ -164,7 +167,14 @@ mod tests {
         assert_eq!(info.nodes, Some(123_456));
         assert_eq!(info.nps, Some(1_500_000));
         assert_eq!(info.time_ms, Some(82));
+        assert_eq!(info.tbhits, Some(0));
         assert_eq!(info.pv, vec!["d2d4", "g8f6", "c2c4", "e7e6"]);
+
+        let tb =
+            parse_info_line("info depth 40 tbhits 1234567 score cp 0 nodes 900 pv e4 e5").unwrap();
+        assert_eq!(tb.tbhits, Some(1_234_567));
+        let no_tb = parse_info_line("info depth 10 score cp 5 pv e2e4 e7e5").unwrap();
+        assert_eq!(no_tb.tbhits, None);
     }
 
     #[test]
